@@ -30,6 +30,12 @@ var claudePrices = map[string]price{
 var codexPrices = map[string]price{
 	"gpt-6.1-sol":   {2, 10, 0.10},
 	"gpt-6.1-terra": {1, 5, 0.05},
+	// shortcut: no published rate found for these Sol versions, so they borrow
+	// gpt-6.1-sol's; replace when OpenAI's rate card lists them.
+	"gpt-6.2-sol": {2, 10, 0.10},
+	"gpt-6-sol":   {2, 10, 0.10},
+	// Rate from a third-party summary of OpenAI's card, not confirmed there.
+	"gpt-6-astra": {10, 50, 1},
 }
 
 func lookup(table map[string]price, model string) (price, bool) {

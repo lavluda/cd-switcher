@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,12 @@ type app struct {
 	ops chan func() error
 
 	pendingLogin bool
+	// loginFrom is the account that was active before Add account, so Cancel
+	// can switch back to it. Empty after a restart; Cancel then picks the first.
+	loginFrom string
+	// trayMenuKey is the labels of the right-click menu last set, so an
+	// unchanged menu is not rebuilt (that would close it while open).
+	trayMenuKey string
 	// agentSessions is the agent inbox, newest reading from the hooks.
 	agentSessions []agents.Session
 	busy          bool // an operation is in progress (drives the status row)
@@ -96,7 +103,9 @@ type app struct {
 	// normalIcon, or (with Show Multiple Profiles on) the composite swatch
 	// strip. Only ever set from buildAndSetMenu, which always runs on the UI
 	// thread, and read by runIconAnim's own stop handler on that same thread.
-	restIcon fyne.Resource
+	restIcon    fyne.Resource
+	restIconKey string
+	gaugeIcons  map[int]fyne.Resource
 
 	// animMu guards animCount/animStop. Account operations and background
 	// stats syncs can both want the spinner at once; a refcount keeps a
@@ -127,9 +136,14 @@ type app struct {
 	alertMu sync.Mutex
 	alerted map[alertKey]struct{}
 
-	// codexCache and copilot hold the other tools' quotas, under statsMu.
-	codexCache map[string]codexEntry
-	copilot    copilotEntry
+	// codexCache, copilot and antigravity hold the other tools' quotas, under statsMu.
+	codexCache  map[string]codexEntry
+	copilot     copilotEntry
+	antigravity antigravityEntry
+
+	// parallelRunning caches the active side-by-side profile IDs, updated by watchParallelWindows and operations.
+	parallelMu      sync.Mutex
+	parallelRunning map[string]bool
 
 	// codexLoginRunning is set while a `codex login` waits in the browser.
 	codexLoginRunning atomic.Bool
@@ -156,6 +170,11 @@ type statEntry struct {
 	fromClaudeCode bool
 	// email is the account's address as Claude Code last reported it.
 	email string
+	// cached on-disk history and daily summaries to avoid reading disk on the UI thread
+	history       []usage.Sample
+	historyLoaded bool
+	daily         usage.Daily
+	dailyLoaded   bool
 }
 
 func main() {
@@ -329,6 +348,7 @@ func (a *app) buildAndSetMenu() {
 
 	a.updateTrayIcon(profiles, active.ID, hasActive, showMultiple)
 	a.ensurePanel()
+	a.setTrayMenu(profiles, active.ID, hasActive)
 	if a.panelShowing() {
 		a.panelWin.SetContent(a.panelContent())
 	}
@@ -369,22 +389,14 @@ func (a *app) watchParallelWindows() {
 		}
 		a.mu.Unlock()
 		if !parallel {
+			a.parallelMu.Lock()
+			a.parallelRunning = nil
+			a.parallelMu.Unlock()
 			r = switcher.NewRestorer()
 			continue
 		}
 
-		running := map[string]bool{}
-		dirs, err := claude.RunningDataDirs()
-		if err != nil {
-			continue
-		}
-		for _, dir := range dirs {
-			for _, id := range ids {
-				if abs, err := filepath.Abs(a.store.ProfileDir(id)); err == nil && filepath.Clean(abs) == dir {
-					running[id] = true
-				}
-			}
-		}
+		running := a.refreshParallelRunning(ids)
 
 		updateQuit, _ := claude.LastUpdateQuit()
 		now := time.Now()
@@ -402,6 +414,33 @@ func (a *app) watchParallelWindows() {
 		default: // worker is busy; try again next tick
 		}
 	}
+}
+
+func (a *app) refreshParallelRunning(ids []string) map[string]bool {
+	running := map[string]bool{}
+	if dirs, err := claude.RunningDataDirs(); err == nil {
+		for _, dir := range dirs {
+			for _, id := range ids {
+				if abs, err := filepath.Abs(a.store.ProfileDir(id)); err == nil && filepath.Clean(abs) == dir {
+					running[id] = true
+				}
+			}
+		}
+	}
+	a.parallelMu.Lock()
+	a.parallelRunning = running
+	a.parallelMu.Unlock()
+	return running
+}
+
+func (a *app) cachedParallelRunning() map[string]bool {
+	a.parallelMu.Lock()
+	defer a.parallelMu.Unlock()
+	out := make(map[string]bool, len(a.parallelRunning))
+	for k, v := range a.parallelRunning {
+		out[k] = v
+	}
+	return out
 }
 
 // doRestoreParallel reopens windows that an update restart closed.
@@ -600,7 +639,6 @@ func (a *app) refreshStats(minAge time.Duration) {
 		return
 	}
 	defer a.statsRefreshing.Store(false)
-	a.refreshOtherQuotas(minAge)
 
 	a.mu.Lock()
 	profiles := append([]profile.Profile(nil), a.cfg.Profiles...)
@@ -616,16 +654,17 @@ func (a *app) refreshStats(minAge time.Duration) {
 		}
 		pending = append(pending, p.ID)
 	}
-	if len(pending) == 0 {
-		a.refresh()
-		return
-	}
 
-	// Spins the tray icon for as long as any profile is still syncing.
+	// Spins the tray icon for as long as any profile or quota is still syncing.
 	start := time.Now()
 	a.beginAnim()
 
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.refreshOtherQuotas(minAge)
+	}()
 	for _, id := range pending {
 		wg.Add(1)
 		go func(id string) {
@@ -730,15 +769,26 @@ func (a *app) useClaudeCodeReading(id, plan, tier string, snap ratelimits.Snapsh
 // auto-switch for a fresh reading.
 func (a *app) recordStats(id string, stats usage.Stats, now time.Time) {
 	sample := usage.Sample{Time: now, FiveHour: stats.FiveHour.Utilization, SevenDay: stats.SevenDay.Utilization}
-	if err := usage.AppendHistory(a.historyPath(id), sample); err != nil {
+	hPath := a.historyPath(id)
+	if err := usage.AppendHistory(hPath, sample); err != nil {
 		logf("stats: append history failed for %q: %v", id, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(a.store.DailyPath(id)), 0o700); err == nil {
-		err = usage.RecordDaily(a.store.DailyPath(id), now, stats.FiveHour.Utilization, stats.SevenDay.Utilization, stats.FiveHour.ResetsAt.Unix())
+	dPath := a.store.DailyPath(id)
+	if err := os.MkdirAll(filepath.Dir(dPath), 0o700); err == nil {
+		err = usage.RecordDaily(dPath, now, stats.FiveHour.Utilization, stats.SevenDay.Utilization, stats.FiveHour.ResetsAt.Unix())
 		if err != nil {
 			logf("stats: record daily failed for %q: %v", id, err)
 		}
 	}
+	hist, _ := usage.LoadHistory(hPath)
+	daily, _ := usage.LoadDaily(dPath)
+	a.statsMu.Lock()
+	if e, ok := a.statsCache[id]; ok {
+		e.history, e.historyLoaded = hist, true
+		e.daily, e.dailyLoaded = daily, true
+		a.statsCache[id] = e
+	}
+	a.statsMu.Unlock()
 	a.maybeWarn(id, stats)
 	a.maybeAutoSwitch(id, stats)
 }
@@ -752,14 +802,15 @@ func (a *app) credentialDir(id string) (dir string, inUse bool) {
 	a.mu.Lock()
 	active := id == a.cfg.ActiveProfile
 	parallel := a.cfg.IsParallel()
+	sw := a.sw
 	a.mu.Unlock()
 	dir = a.store.ProfileDir(id)
 	if parallel {
 		running, _ := claude.DataDirRunning(dir)
 		return dir, running
 	}
-	if active && a.sw != nil {
-		return a.sw.LiveDir(), true
+	if active && sw != nil {
+		return sw.LiveDir(), true
 	}
 	return dir, false
 }
@@ -854,21 +905,86 @@ func (a *app) historyPath(id string) string {
 
 func (a *app) setStatEntry(id string, next statEntry) {
 	a.statsMu.Lock()
+	prev, hadPrev := a.statsCache[id]
+	a.statsMu.Unlock()
+
+	if !hadPrev || !prev.historyLoaded {
+		prev.history, _ = usage.LoadHistory(a.historyPath(id))
+		prev.historyLoaded = true
+	}
+	if !hadPrev || !prev.dailyLoaded {
+		prev.daily, _ = usage.LoadDaily(a.store.DailyPath(id))
+		prev.dailyLoaded = true
+	}
+
+	a.statsMu.Lock()
 	defer a.statsMu.Unlock()
 	if next.err != nil {
-		if prev, ok := a.statsCache[id]; ok && !prev.fetchedAt.IsZero() {
+		if hadPrev && !prev.fetchedAt.IsZero() {
 			next.stats, next.fetchedAt = prev.stats, prev.fetchedAt
 			next.plan, next.tier = prev.plan, prev.tier
 		}
 	}
 	if next.email == "" {
-		next.email = a.statsCache[id].email
+		next.email = prev.email
 	}
+	next.history, next.historyLoaded = prev.history, prev.historyLoaded
+	next.daily, next.dailyLoaded = prev.daily, prev.dailyLoaded
 	next.stats = next.stats.Rolled(time.Now())
 	if a.statsCache == nil {
 		a.statsCache = map[string]statEntry{}
 	}
 	a.statsCache[id] = next
+}
+
+func (a *app) cachedHistory(id string) []usage.Sample {
+	if id == "" {
+		return nil
+	}
+	a.statsMu.Lock()
+	e, ok := a.statsCache[id]
+	a.statsMu.Unlock()
+	if ok && e.historyLoaded {
+		return e.history
+	}
+	h, err := usage.LoadHistory(a.historyPath(id))
+	if err != nil {
+		return nil
+	}
+	a.statsMu.Lock()
+	if a.statsCache == nil {
+		a.statsCache = map[string]statEntry{}
+	}
+	e = a.statsCache[id]
+	e.history, e.historyLoaded = h, true
+	a.statsCache[id] = e
+	a.statsMu.Unlock()
+	return h
+}
+
+func (a *app) cachedDaily(id string) usage.Daily {
+	if id == "" {
+		return usage.Daily{}
+	}
+	a.statsMu.Lock()
+	e, ok := a.statsCache[id]
+	a.statsMu.Unlock()
+	if ok && e.dailyLoaded {
+		return e.daily
+	}
+	d, err := usage.LoadDaily(a.store.DailyPath(id))
+	if err != nil {
+		return usage.Daily{}
+	}
+	a.statsMu.Lock()
+	if a.statsCache == nil {
+		a.statsCache = map[string]statEntry{}
+	}
+	e = a.statsCache[id]
+	e.daily, e.dailyLoaded = d, true
+	a.statsCache[id] = e
+	a.statsMu.Unlock()
+	return d
 }
 
 // statLinesFor renders a profile's cached usage stats for the tray dropdown.
@@ -904,21 +1020,21 @@ func (a *app) statLinesFor(id string) []*fyne.MenuItem {
 	}
 	fh, sd := e.stats.FiveHour, e.stats.SevenDay
 	session := fmt.Sprintf("Session %.0f%% · resets %s", fh.Utilization, fh.ResetsAt.Local().Format("3:04pm"))
-	if history, err := usage.LoadHistory(a.historyPath(id)); err == nil {
+	if history := a.cachedHistory(id); len(history) > 0 {
 		if eta, ok := usage.ForecastSession(history, time.Now(), fh.ResetsAt); ok {
 			session += " · full ~" + eta.Local().Format("3:04pm")
 		}
 	}
 	items = append(items,
-		gaugeItem(session, fh.Utilization, a.onTrayTap),
-		gaugeItem(fmt.Sprintf("Weekly %.0f%% · resets %s",
+		a.gaugeItem(session, fh.Utilization, a.onTrayTap),
+		a.gaugeItem(fmt.Sprintf("Weekly %.0f%% · resets %s",
 			sd.Utilization, sd.ResetsAt.Local().Format("Mon Jan 2")), sd.Utilization, a.onTrayTap),
 	)
 	// Accounts with Fable get its own weekly limit; the other model meters
 	// stay in Settings.
 	for _, m := range e.stats.Meters() {
 		if strings.Contains(strings.ToLower(m.Label), "fable") {
-			items = append(items, gaugeItem(fmt.Sprintf("%s %.0f%% · resets %s",
+			items = append(items, a.gaugeItem(fmt.Sprintf("%s %.0f%% · resets %s",
 				m.Label, m.Utilization, m.ResetsAt.Local().Format("Mon Jan 2")), m.Utilization, a.onTrayTap))
 		}
 	}
@@ -945,9 +1061,18 @@ func dimItem(label string) *fyne.MenuItem {
 	return it
 }
 
-func gaugeItem(label string, pct float64, action func()) *fyne.MenuItem {
+func (a *app) gaugeItem(label string, pct float64, action func()) *fyne.MenuItem {
 	it := fyne.NewMenuItem(label, action)
-	it.Icon = fyne.NewStaticResource(fmt.Sprintf("gauge%.0f.png", pct), icon.Gauge(pct))
+	key := int(math.Round(pct))
+	if a.gaugeIcons == nil {
+		a.gaugeIcons = map[int]fyne.Resource{}
+	}
+	res, ok := a.gaugeIcons[key]
+	if !ok {
+		res = fyne.NewStaticResource(fmt.Sprintf("gauge%d.png", key), icon.Gauge(float64(key)))
+		a.gaugeIcons[key] = res
+	}
+	it.Icon = res
 	return it
 }
 
@@ -1084,6 +1209,7 @@ func (a *app) runIconAnim(stop chan struct{}) {
 // own stop handler picks up a.restIcon once it finishes.
 func (a *app) updateTrayIcon(profiles []profile.Profile, activeID string, hasActive, showMultiple bool) {
 	next := a.normalIcon
+	key := "normal"
 	if showMultiple && len(profiles) > 1 {
 		activeIndex := -1
 		if hasActive {
@@ -1098,14 +1224,25 @@ func (a *app) updateTrayIcon(profiles []profile.Profile, activeID string, hasAct
 		for i, p := range profiles {
 			colors[i] = p.ColorIndex(i)
 		}
-		data := icon.MultiProfileIconColors(colors, activeIndex)
-		next = fyne.NewStaticResource(fmt.Sprintf("cd-switcher-multi-%d-%d-%v", len(profiles), activeIndex, colors), data)
+		key = fmt.Sprintf("cd-switcher-multi-%d-%d-%v", len(profiles), activeIndex, colors)
+		if key == a.restIconKey && a.restIcon != nil {
+			next = a.restIcon
+		} else {
+			data := icon.MultiProfileIconColors(colors, activeIndex)
+			next = fyne.NewStaticResource(key, data)
+		}
 	} else if hasActive {
 		if pct, ok := a.sessionPercent(activeID); ok {
-			next = fyne.NewStaticResource(fmt.Sprintf("cd-switcher-gauge-%.0f", pct), icon.TrayGauge(pct))
+			key = fmt.Sprintf("cd-switcher-gauge-%.0f", pct)
+			if key == a.restIconKey && a.restIcon != nil {
+				next = a.restIcon
+			} else {
+				next = fyne.NewStaticResource(key, icon.TrayGauge(pct))
+			}
 		}
 	}
 	a.restIcon = next
+	a.restIconKey = key
 
 	a.animMu.Lock()
 	spinning := a.animCount > 0
@@ -1136,9 +1273,6 @@ func (a *app) doSwitch(id string) error {
 	if a.cfg.IsParallel() {
 		return a.doOpenParallel(id)
 	}
-	if a.pendingLogin {
-		return errors.New("finish adding the new account first: choose “Save this account” in the menu")
-	}
 	p, _ := a.cfg.Find(id)
 	logf("switching to %q (id=%s)", p.Label, id)
 	from := a.cfg.ActiveProfile
@@ -1151,8 +1285,9 @@ func (a *app) doSwitch(id string) error {
 		}
 	}
 	if err := a.sw.SwitchTo(a.cfg, id, true); err != nil {
-		return err
+		return err // a pending new login stays pending
 	}
+	a.pendingLogin, a.loginFrom = false, ""
 	if switchCLI {
 		if _, err := clicreds.Restore(a.store.Root(), id); err != nil {
 			logf("restore CLI login for %q: %v", p.Label, err)
@@ -1200,6 +1335,12 @@ func (a *app) doOpenParallel(id string) error {
 	if err := a.sw.OpenParallel(a.cfg, id); err != nil {
 		return err
 	}
+	a.parallelMu.Lock()
+	if a.parallelRunning == nil {
+		a.parallelRunning = map[string]bool{}
+	}
+	a.parallelRunning[id] = true
+	a.parallelMu.Unlock()
 	if !already {
 		_ = zenity.Notify(fmt.Sprintf("Opened %s", p.Label))
 	}
@@ -1210,7 +1351,11 @@ func (a *app) doCloseParallel(id string) error {
 	if a.sw == nil {
 		return errors.New("Claude Desktop data directory not found")
 	}
-	return a.sw.CloseParallel(id)
+	err := a.sw.CloseParallel(id)
+	a.parallelMu.Lock()
+	delete(a.parallelRunning, id)
+	a.parallelMu.Unlock()
+	return err
 }
 
 func (a *app) doMove(id string, delta int) error {
@@ -1474,18 +1619,14 @@ func (a *app) doAddAccount() error {
 	if a.sw == nil {
 		return errors.New("Claude Desktop data directory not found")
 	}
-
-	// If we have never captured the current account, do that first so it isn't
-	// lost when we clear the live dir for a fresh login.
-	if a.cfg.ActiveProfile == "" && len(a.cfg.Profiles) == 0 {
-		if err := a.captureCurrent("Personal"); err != nil {
-			return err
-		}
+	if a.pendingLogin {
+		// A second clear would delete the new login before it is saved.
+		return errors.New("save or cancel the account you're adding first")
 	}
 
 	err := a.unlocked(func() error {
 		return zenity.Question(
-			"This will quit Claude Desktop, save your current account, and open a fresh login screen.\n\nLog into the other account, then choose “Save this account”.",
+			"This will quit Claude Desktop, save your current account, and open a fresh login screen.\n\nSign in to the other account, then choose “Save account” in CD-Switcher.",
 			zenity.Title("Add account"),
 			zenity.OKLabel("Continue"),
 		)
@@ -1494,10 +1635,57 @@ func (a *app) doAddAccount() error {
 		return err // ErrCanceled handled upstream
 	}
 
-	if err := a.sw.PrepareCleanLogin(a.cfg); err != nil {
-		return err
+	// If we have never captured the current account, do that first so it isn't
+	// lost when we clear the live dir for a fresh login.
+	if a.cfg.ActiveProfile == "" && len(a.cfg.Profiles) == 0 {
+		label, err := a.askLabel("Name the account you're currently signed into:", "Capture current account", "Personal")
+		if err != nil {
+			return err
+		}
+		if label == "" {
+			label = "Personal"
+		}
+		if err := a.sw.CaptureAs(a.cfg, profile.Profile{ID: a.cfg.NewID(label), Label: label, CreatedAt: time.Now()}); err != nil {
+			return err
+		}
 	}
-	a.pendingLogin = true
+
+	from := a.cfg.ActiveProfile
+	err = a.sw.PrepareCleanLogin(a.cfg)
+	if a.cfg.ActiveProfile == "" {
+		// The live data is cleared even when relaunching Claude failed, so
+		// keep Save and Cancel available.
+		a.pendingLogin, a.loginFrom = true, from
+	}
+	return err
+}
+
+// doCancelAdd drops the unsaved new login and switches back to the account
+// that was active before Add account.
+func (a *app) doCancelAdd() error {
+	if len(a.cfg.Profiles) == 0 {
+		a.pendingLogin = false
+		return nil
+	}
+	id := a.cfg.Profiles[0].ID
+	if _, ok := a.cfg.Find(a.loginFrom); ok {
+		id = a.loginFrom
+	}
+	a.loginFrom = ""
+	return a.doSwitch(id) // clears pendingLogin
+}
+
+// doRetryClaude looks for Claude Desktop again after it was missing at start,
+// and offers the first capture once it is there.
+func (a *app) doRetryClaude() error {
+	sw, err := switcher.New(a.store)
+	if err != nil {
+		return fmt.Errorf("Claude Desktop is still not installed or has not been opened yet: %w", err)
+	}
+	a.mu.Lock() // the panel reads a.sw under the lock
+	a.sw = sw
+	a.mu.Unlock()
+	go a.firstRunIfNeeded()
 	return nil
 }
 
@@ -1518,6 +1706,7 @@ func (a *app) doSaveAccount() error {
 		return err
 	}
 	a.pendingLogin = false
+	a.loginFrom = ""
 	if err := claude.Launch(); err != nil {
 		return err
 	}
@@ -1659,8 +1848,12 @@ func (a *app) firstRunIfNeeded() {
 		return
 	}
 
+	msg := "Welcome! Capture the account you're currently signed into in Claude Desktop as your first profile?\n\nClaude will briefly quit and reopen."
+	if runtime.GOOS == "darwin" {
+		msg += "\n\nmacOS will then ask whether cd-switcher may use “Claude Safe Storage”. Choose Always Allow so CD-Switcher can show your usage limits."
+	}
 	err := zenity.Question(
-		"Welcome! Capture the account you're currently signed into in Claude Desktop as your first profile?\n\nClaude will briefly quit and reopen.",
+		msg,
 		zenity.Title("CD-Switcher setup"),
 		zenity.OKLabel("Capture"),
 	)

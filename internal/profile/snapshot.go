@@ -185,6 +185,9 @@ func copyEntry(src, dst string) error {
 }
 
 func copyFile(src, dst string, info os.FileInfo) error {
+	if tryCloneFile(src, dst) {
+		return nil
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err

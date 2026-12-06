@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image/color"
+	"runtime"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -13,8 +14,10 @@ import (
 	"github.com/lavluda/cd-switcher/internal/harness"
 	"github.com/lavluda/cd-switcher/internal/login"
 	"github.com/lavluda/cd-switcher/internal/profile"
+	"github.com/lavluda/cd-switcher/internal/selfupdate"
 	"github.com/lavluda/cd-switcher/internal/terminal"
 	"github.com/lavluda/cd-switcher/internal/uitheme"
+	"github.com/lavluda/cd-switcher/internal/updatecheck"
 )
 
 // settingsPage is one page of the panel, found by its title.
@@ -50,6 +53,10 @@ func (a *app) generalTabContent() fyne.CanvasObject {
 	warnAt := a.cfg.WarnPercent()
 	autoCheckUpdates := a.cfg.AutoCheckUpdatesEnabled()
 	term := a.cfg.Terminal
+	checking := a.updateChecking
+	latest := a.cfg.LatestVersion
+	latestURL := a.cfg.LatestVersionURL
+	lastCheck := a.cfg.LastUpdateCheck
 	a.mu.Unlock()
 
 	mode := 0
@@ -60,8 +67,12 @@ func (a *app) generalTabContent() fyne.CanvasObject {
 	if warnAt == 70 || warnAt == 80 || warnAt == 90 {
 		warn = fmt.Sprintf("%d%%", warnAt)
 	}
+	hotkeys := "" // the global hotkeys are macOS only
+	if runtime.GOOS == "darwin" {
+		hotkeys = "Control-Option-S opens the next account. Control-Option-1 to 9 opens that account."
+	}
 	accounts := prefGroup(c,
-		prefRow(c, "Open accounts", "Control-Option-S opens the next account. Control-Option-1 to 9 opens that account.",
+		prefRow(c, "Open accounts", hotkeys,
 			homeSegmented(c, []string{"Switch accounts", "Side by side"}, mode, 12, 12, func(i int) {
 				if i == mode {
 					return
@@ -83,8 +94,26 @@ func (a *app) generalTabContent() fyne.CanvasObject {
 		startup = append(startup, prefRow(c, "Open CD-Switcher at login", "",
 			prefToggle(c, launchAtLogin, true, func(on bool) { a.runOp(func() error { return a.doSetLogin(on) }) })))
 	}
-	startup = append(startup, prefRow(c, "Check for updates automatically", "Checks once a day in the background. Check for Updates in the tray menu runs one on demand.",
+	startup = append(startup, prefRow(c, "Check for updates automatically", "Checks once a day in the background.",
 		prefToggle(c, autoCheckUpdates, true, func(on bool) { a.runOp(func() error { return a.doSetAutoCheckUpdates(on) }) })))
+	updateSub := "Version " + version
+	if !lastCheck.IsZero() {
+		updateSub += " · last checked " + lastCheck.Local().Format("Jan 2, 3:04 PM")
+	}
+	var updateBtn fyne.CanvasObject
+	switch {
+	case checking:
+		updateBtn = container.NewCenter(newPayButton("Checking…", c.label2, c.fill, nil, c.fill, 11.5, true, 5, 12, 14, nil))
+	case latest != "" && updatecheck.IsNewer(version, latest):
+		label := "Update available: " + latest
+		if selfupdate.Supported() {
+			label = "Install " + latest
+		}
+		updateBtn = homeBtn(c, label, true, func() { go a.installUpdate(latest, latestURL) })
+	default:
+		updateBtn = homeBtn(c, "Check for updates", false, func() { go a.checkForUpdates() })
+	}
+	startup = append(startup, prefRow(c, "Software update", updateSub, updateBtn))
 
 	apps := terminal.Apps()
 	if term == "" {
@@ -92,9 +121,9 @@ func (a *app) generalTabContent() fyne.CanvasObject {
 	}
 	hasTool := harness.Installed(harness.Claude, "") || harness.Installed(harness.Codex, "") || harness.Installed(harness.Cursor, "") || harness.Installed(harness.OpenCode, "")
 	tools := prefGroup(c,
-		prefRow(c, "Agent inbox", "Lists your Claude Code, Codex, Cursor and OpenCode sessions in the menu, and notifies you when one needs your permission or finishes. Adds a small hook to each tool; your other hooks stay as they are.",
+		prefRow(c, "Agent inbox", "Lists your Claude Code, Codex, Cursor and OpenCode sessions on Home, and notifies you when one needs your permission or finishes. Adds a small hook to each tool; your other hooks stay as they are.",
 			prefToggle(c, inboxInstalled(), hasTool, func(on bool) { a.runOp(func() error { return a.doSetInbox(on) }) })),
-		prefRow(c, "Terminal", "Used by Open Claude Code and Open Codex in the menu.",
+		prefRow(c, "Terminal", "Used by the Open in Terminal buttons on Home.",
 			homeSelect(c, term, apps, true, func(v string) { a.runOp(func() error { return a.doSetTerminal(v) }) })),
 		prefRow(c, "Setup file", "Providers, MCP servers, skills and instructions, to move to another computer. Accounts and API keys stay here.",
 			container.New(layout.NewCustomPaddedHBoxLayout(8),

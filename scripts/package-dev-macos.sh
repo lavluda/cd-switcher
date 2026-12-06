@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+export COPYFILE_DISABLE=1
+
 app=bin/CD-Switcher-dev.app
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -36,4 +38,5 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
+find "$app" -name "._*" -delete 2>/dev/null || true
 codesign --force --sign - "$app"

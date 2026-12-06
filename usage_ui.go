@@ -21,6 +21,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/lavluda/cd-switcher/internal/antigravity"
 	"github.com/lavluda/cd-switcher/internal/cursorusage"
 	"github.com/lavluda/cd-switcher/internal/opencodeusage"
 	"github.com/lavluda/cd-switcher/internal/sessionlog"
@@ -42,6 +43,7 @@ type usageState struct {
 	cursorPercent float64
 	cursorResets  time.Time
 	opencodeAt    time.Time
+	antigravityAt time.Time
 }
 
 // codexColor marks Codex in the chart and tables; Claude Code uses the
@@ -54,6 +56,9 @@ var cursorColor = color.NRGBA{R: 0x6E, G: 0x56, B: 0xCF, A: 0xFF}
 // opencodeColor marks OpenCode in the chart and tables.
 var opencodeColor = color.NRGBA{R: 0xC4, G: 0xA3, B: 0x5A, A: 0xFF}
 
+// antigravityColor marks Antigravity in the chart and tables.
+var antigravityColor = color.NRGBA{R: 0x1A, G: 0x73, B: 0xE8, A: 0xFF}
+
 func toolColor(tool string) color.Color {
 	switch tool {
 	case sessionlog.Claude:
@@ -64,13 +69,15 @@ func toolColor(tool string) color.Color {
 		return cursorColor
 	case sessionlog.OpenCode:
 		return opencodeColor
+	case sessionlog.Antigravity:
+		return antigravityColor
 	}
 	return uitheme.CurrentMuted()
 }
 
-var usageTools = []string{"", sessionlog.Claude, sessionlog.Codex, sessionlog.Cursor, sessionlog.OpenCode}
+var usageTools = []string{"", sessionlog.Claude, sessionlog.Codex, sessionlog.Cursor, sessionlog.OpenCode, sessionlog.Antigravity}
 
-var usageNames = []string{"Claude Code", "Codex", "Cursor", "OpenCode"}
+var usageNames = []string{"Claude Code", "Codex", "Cursor", "OpenCode", "Antigravity"}
 
 // redrawSettings rebuilds the open page after a choice on it.
 func (a *app) redrawSettings() {
@@ -92,6 +99,7 @@ func (a *app) scanUsage() {
 		}
 		a.scanCursor(u)
 		a.scanOpenCode(u)
+		a.scanAntigravity(u)
 		fyne.Do(func() {
 			u.scannedAt = time.Now()
 			a.redrawSettings()
@@ -160,6 +168,30 @@ func (a *app) scanOpenCode(u *usageState) {
 	u.scanner.Replace(sessionlog.OpenCode, ext)
 }
 
+// scanAntigravity fills the Usage page from Antigravity session transcript logs.
+func (a *app) scanAntigravity(u *usageState) {
+	if !u.antigravityAt.IsZero() && time.Since(u.antigravityAt) < 5*time.Minute {
+		return
+	}
+	rows, err := antigravity.ReadSessions(time.Now().Add(-sessionlog.Window))
+	u.antigravityAt = time.Now()
+	if err != nil {
+		logf("antigravity usage: %v", err)
+		return
+	}
+	ext := make([]sessionlog.External, 0, len(rows))
+	for _, r := range rows {
+		ext = append(ext, sessionlog.External{
+			At: r.At, Model: r.Model, Project: r.Project,
+			Usage: sessionlog.Usage{
+				Requests: 1, Input: r.Input, Output: r.Output,
+				CacheRead: r.CacheRead, CacheWrite: r.CacheWrite, Cost: r.Cost,
+			},
+		})
+	}
+	u.scanner.Replace(sessionlog.Antigravity, ext)
+}
+
 func (a *app) usageTabContent() fyne.CanvasObject {
 	c := homePalette()
 	u := &a.usage
@@ -178,12 +210,13 @@ func (a *app) usageTabContent() fyne.CanvasObject {
 		u.scannedAt = time.Time{}
 		u.cursorAt = time.Time{}
 		u.opencodeAt = time.Time{}
+		u.antigravityAt = time.Time{}
 		a.scanUsage()
 	})
 	header := container.NewBorder(nil, nil,
 		vbox(2, homeText("Usage", 20, true, c.label), homeText("Tokens and estimated cost, priced at API list rates", 12, false, c.label2)),
 		container.New(layout.NewCustomPaddedHBoxLayout(8), container.NewCenter(homeText(status, 11.5, false, c.label2)), refresh))
-	note := lowLabel("Claude Code and Codex come from the session logs on this computer. Cursor comes from the usage its signed-in account reports. OpenCode comes from its local database.")
+	note := lowLabel("Claude Code and Codex come from the session logs on this computer. Cursor comes from the usage its signed-in account reports. OpenCode and Antigravity come from their local databases and logs.")
 
 	ranges := homeSegmented(c, []string{"Today", "7 days", "30 days"}, u.rangeIdx, 12, 11, func(i int) { u.rangeIdx = i; a.redrawSettings() })
 	tools := homeSegmented(c, append([]string{"All tools"}, usageNames...), u.toolIdx, 12, 11, func(i int) { u.toolIdx = i; a.redrawSettings() })

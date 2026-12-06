@@ -8,15 +8,24 @@ package main
 #import <Cocoa/Cocoa.h>
 #include <stdlib.h>
 
-static void place_panel(const char *title, double width, double height) {
+static NSWindow *cached_window = nil;
+
+static NSWindow *find_window(const char *title) {
 	NSString *want = [NSString stringWithUTF8String:title];
-	NSWindow *target = nil;
+	if (cached_window != nil && [[cached_window title] isEqualToString:want]) {
+		return cached_window;
+	}
 	for (NSWindow *w in [NSApp windows]) {
 		if ([[w title] isEqualToString:want]) {
-			target = w;
-			break;
+			cached_window = w;
+			return w;
 		}
 	}
+	return nil;
+}
+
+static void place_panel(const char *title, double width, double height) {
+	NSWindow *target = find_window(title);
 	if (target == nil) {
 		return;
 	}
@@ -52,14 +61,6 @@ static void place_panel(const char *title, double width, double height) {
 	[target setFrame:NSMakeRect(x, y, width, height) display:YES];
 }
 
-static NSWindow *find_window(const char *title) {
-	NSString *want = [NSString stringWithUTF8String:title];
-	for (NSWindow *w in [NSApp windows]) {
-		if ([[w title] isEqualToString:want]) return w;
-	}
-	return nil;
-}
-
 // The offset between the mouse and the window origin when a drag starts.
 static NSPoint drag_offset;
 
@@ -71,7 +72,7 @@ static void drag_begin(const char *title) {
 }
 
 static void drag_move(const char *title) {
-	NSWindow *w = find_window(title);
+	NSWindow *w = cached_window != nil ? cached_window : find_window(title);
 	if (w == nil) return;
 	NSPoint p = [NSEvent mouseLocation];
 	[w setFrameOrigin:NSMakePoint(p.x - drag_offset.x, p.y - drag_offset.y)];
@@ -90,11 +91,9 @@ static double visible_height(void) {
 }
 
 static int panel_visible(const char *title) {
-	NSString *want = [NSString stringWithUTF8String:title];
-	for (NSWindow *w in [NSApp windows]) {
-		if ([[w title] isEqualToString:want]) {
-			return [w isVisible] ? 1 : 0;
-		}
+	NSWindow *w = find_window(title);
+	if (w != nil) {
+		return [w isVisible] ? 1 : 0;
 	}
 	return 0;
 }

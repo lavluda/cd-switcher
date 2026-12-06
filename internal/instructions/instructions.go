@@ -25,6 +25,7 @@ func Targets() []Target {
 		{harness.Gemini, filepath.Join(harness.GeminiDir(), "GEMINI.md")},
 		{harness.OpenCode, filepath.Join(harness.OpenCodeDir(), "AGENTS.md")},
 		{harness.Qwen, filepath.Join(harness.QwenDir(), "QWEN.md")},
+		{harness.Antigravity, filepath.Join(harness.AntigravityConfigDir(), "AGENTS.md")},
 	}
 	var out []Target
 	for _, t := range all {

@@ -5,8 +5,9 @@
 //	Claude Desktop  claude_desktop_config.json mcpServers (local servers only)
 //	Codex           ~/.codex/config.toml       [mcp_servers.<name>]
 //	Cursor          ~/.cursor/mcp.json         mcpServers
-//	OpenCode        opencode.json              mcp
-//	Gemini CLI      ~/.gemini/settings.json    mcpServers
+//	OpenCode        opencode.json                    mcp
+//	Gemini CLI      ~/.gemini/settings.json          mcpServers
+//	Antigravity     ~/.gemini/config/mcp_config.json mcpServers
 //
 // Only user-level files are touched; project servers stay the project's. An
 // entry that already exists is left as written unless the server was edited
@@ -61,7 +62,7 @@ func (s Server) Valid() error {
 }
 
 // Tools lists the tools MCP servers can be written to, in display order.
-var Tools = []string{harness.Claude, harness.Desktop, harness.Codex, harness.Cursor, harness.OpenCode, harness.Gemini}
+var Tools = []string{harness.Claude, harness.Desktop, harness.Codex, harness.Cursor, harness.OpenCode, harness.Gemini, harness.Antigravity}
 
 // Supports reports whether a tool can take this server from a config file.
 // Claude Desktop's file only holds local servers; remote ones are added in
@@ -80,6 +81,8 @@ func jsonPath(tool, desktopDir string) (path, key string) {
 		return harness.OpenCodeConfig(), "mcp"
 	case harness.Gemini:
 		return filepath.Join(harness.GeminiDir(), "settings.json"), "mcpServers"
+	case harness.Antigravity:
+		return filepath.Join(harness.AntigravityConfigDir(), "mcp_config.json"), "mcpServers"
 	}
 	return "", ""
 }

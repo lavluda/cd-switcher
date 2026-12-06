@@ -45,7 +45,7 @@ func readKeychainSecret() ([]byte, error) {
 		out, err := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password",
 			"-w", "-s", "Claude Safe Storage", "-a", "Claude Key").Output()
 		if err != nil {
-			return nil, fmt.Errorf("secret: read Keychain secret: %w", err)
+			return nil, fmt.Errorf("%w: %v", ErrKeychain, err)
 		}
 		keychainCache.secret = bytes.TrimRight(out, "\n")
 	}

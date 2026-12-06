@@ -20,3 +20,6 @@
 /cd-switcher
 /.tmp/
 /.omc/
+
+# Local release output (scripts/release-macos.sh)
+dist/

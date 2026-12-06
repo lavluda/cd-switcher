@@ -12,12 +12,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ncruces/zenity"
 
+	"github.com/lavluda/cd-switcher/internal/antigravity"
 	"github.com/lavluda/cd-switcher/internal/cctoggles"
 	"github.com/lavluda/cd-switcher/internal/claude"
 	"github.com/lavluda/cd-switcher/internal/codex"
@@ -45,6 +49,12 @@ type codexEntry struct {
 
 type copilotEntry struct {
 	quota     copilot.Quota
+	fetchedAt time.Time
+	err       error
+}
+
+type antigravityEntry struct {
+	quota     antigravity.QuotaSummary
 	fetchedAt time.Time
 	err       error
 }
@@ -255,69 +265,105 @@ func (a *app) doCodexRemove(id string) error {
 
 // ---------- quotas beyond Claude ----------
 
-// refreshOtherQuotas fetches Codex and Copilot quotas older than minAge.
+// refreshOtherQuotas fetches Codex, Copilot and Antigravity quotas older than minAge concurrently.
 func (a *app) refreshOtherQuotas(minAge time.Duration) {
 	a.mu.Lock()
 	accts := append([]profile.CodexAccount(nil), a.cfg.CodexAccounts...)
 	active := a.cfg.ActiveCodex
 	a.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, acct := range accts {
+		acct := acct
 		a.statsMu.Lock()
 		prev := a.codexCache[acct.ID]
 		a.statsMu.Unlock()
 		if time.Since(prev.fetchedAt) < minAge && prev.err == nil {
 			continue
 		}
-		path, canRefresh, cleanup := a.codexSavedPath(acct.ID), true, func() {}
-		if acct.ID == active {
-			// Codex keeps the live login fresh itself; refreshing it here
-			// would spend a refresh token Codex still holds.
-			live, done, err := codex.LiveFile()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			path, canRefresh, cleanup := a.codexSavedPath(acct.ID), true, func() {}
+			if acct.ID == active {
+				// Codex keeps the live login fresh itself; refreshing it here
+				// would spend a refresh token Codex still holds.
+				live, done, err := codex.LiveFile()
+				if err != nil {
+					logf("codex usage for %q: %v", acct.Label, err)
+					return
+				}
+				path, canRefresh, cleanup = live, false, done
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			q, err := codex.Usage(ctx, path, canRefresh)
+			cancel()
+			cleanup()
+			next := codexEntry{quota: q, fetchedAt: time.Now(), err: err}
 			if err != nil {
 				logf("codex usage for %q: %v", acct.Label, err)
-				continue
+				next.quota, next.fetchedAt = prev.quota, prev.fetchedAt
 			}
-			path, canRefresh, cleanup = live, false, done
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		q, err := codex.Usage(ctx, path, canRefresh)
-		cancel()
-		cleanup()
-		next := codexEntry{quota: q, fetchedAt: time.Now(), err: err}
-		if err != nil {
-			logf("codex usage for %q: %v", acct.Label, err)
-			next.quota, next.fetchedAt = prev.quota, prev.fetchedAt
-		}
-		a.statsMu.Lock()
-		if a.codexCache == nil {
-			a.codexCache = map[string]codexEntry{}
-		}
-		a.codexCache[acct.ID] = next
-		a.statsMu.Unlock()
-		if err == nil && acct.ID == active {
-			a.maybeAutoSwitchCodex(acct.ID, q)
-		}
+			a.statsMu.Lock()
+			if a.codexCache == nil {
+				a.codexCache = map[string]codexEntry{}
+			}
+			a.codexCache[acct.ID] = next
+			a.statsMu.Unlock()
+			if err == nil && acct.ID == active {
+				a.maybeAutoSwitchCodex(acct.ID, q)
+			}
+		}()
 	}
 
 	a.statsMu.Lock()
 	prev := a.copilot
 	a.statsMu.Unlock()
 	if time.Since(prev.fetchedAt) >= minAge || prev.err != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		q, err := copilot.Fetch(ctx)
-		cancel()
-		next := copilotEntry{quota: q, fetchedAt: time.Now(), err: err}
-		if err != nil {
-			if !errors.Is(err, copilot.ErrNoLogin) {
-				logf("copilot quota: %v", err)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			q, err := copilot.Fetch(ctx)
+			cancel()
+			next := copilotEntry{quota: q, fetchedAt: time.Now(), err: err}
+			if err != nil {
+				if !errors.Is(err, copilot.ErrNoLogin) {
+					logf("copilot quota: %v", err)
+				}
+				next.quota, next.fetchedAt = prev.quota, prev.fetchedAt
 			}
-			next.quota, next.fetchedAt = prev.quota, prev.fetchedAt
-		}
-		a.statsMu.Lock()
-		a.copilot = next
-		a.statsMu.Unlock()
+			a.statsMu.Lock()
+			a.copilot = next
+			a.statsMu.Unlock()
+		}()
 	}
+
+	if harness.Installed(harness.Antigravity, "") {
+		a.statsMu.Lock()
+		prevAG := a.antigravity
+		a.statsMu.Unlock()
+		if time.Since(prevAG.fetchedAt) >= minAge || prevAG.err != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				q, err := antigravity.FetchQuota(ctx)
+				cancel()
+				next := antigravityEntry{quota: q, fetchedAt: time.Now(), err: err}
+				if err != nil {
+					if !errors.Is(err, antigravity.ErrNotRunning) {
+						logf("antigravity quota: %v", err)
+					}
+					next.quota, next.fetchedAt = prevAG.quota, prevAG.fetchedAt
+				}
+				a.statsMu.Lock()
+				a.antigravity = next
+				a.statsMu.Unlock()
+			}()
+		}
+	}
+	wg.Wait()
 }
 
 // maybeAutoSwitchCodex moves Codex to the saved account with the most room
@@ -504,8 +550,11 @@ func (a *app) doProviderDelete(id string) error {
 
 // probeProvider measures a provider's endpoint and reports it in a
 // notification. It runs off the op queue: it touches no state.
-func (a *app) probeProvider(p provider.Provider) {
+func (a *app) probeProvider(p provider.Provider, done func()) {
 	go func() {
+		if done != nil {
+			defer done()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		d, err := provider.Probe(ctx, p.BaseURL)
@@ -838,6 +887,21 @@ func (a *app) openInTerminal(command string) {
 	go func() {
 		if err := terminal.Open(app, command); err != nil {
 			notifyErr("Could not open the terminal", err)
+		}
+	}()
+}
+
+// openAntigravity launches or activates the Antigravity desktop app.
+func (a *app) openAntigravity() {
+	go func() {
+		if runtime.GOOS == "darwin" {
+			if err := exec.Command("open", "-a", "Antigravity").Run(); err != nil {
+				notifyErr("Could not open Antigravity", err)
+			}
+		} else {
+			if err := exec.Command("antigravity").Run(); err != nil {
+				notifyErr("Could not open Antigravity", err)
+			}
 		}
 	}()
 }

@@ -109,7 +109,13 @@ func (a *app) watchInbox() {
 			a.mu.Lock()
 			a.agentSessions = list
 			a.mu.Unlock()
-			fyne.Do(a.buildAndSetMenu)
+			fyne.Do(func() {
+				// Only rebuild the panel when on the Home tab where sessions are shown,
+				// so background session updates never reset scroll/focus on other tabs.
+				if a.panelShowing() && panelTab == "" {
+					a.redrawPanel()
+				}
+			})
 		}
 	}
 }

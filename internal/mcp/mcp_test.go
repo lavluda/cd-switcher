@@ -19,7 +19,7 @@ func setup(t *testing.T) (h, desktop string) {
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	desktop = filepath.Join(h, "Desktop")
-	for _, d := range []string{".claude", ".codex", ".cursor", ".config/opencode", desktop} {
+	for _, d := range []string{".claude", ".codex", ".cursor", ".config/opencode", ".gemini/config", desktop} {
 		os.MkdirAll(filepath.Join(h, strings.TrimPrefix(d, h)), 0o700)
 	}
 	os.WriteFile(filepath.Join(h, ".claude.json"), []byte(`{"numStartups":3,"mcpServers":{"fs":{"type":"stdio","command":"npx","args":["-y","fs"],"env":{"A":"1"}}}}`), 0o600)
@@ -79,6 +79,11 @@ func TestImportMergesAndApplyAddsRemoves(t *testing.T) {
 	cm.Get("remote", &r)
 	if r.URL != "https://r/mcp" {
 		t.Fatalf("cursor = %s", mustJSON(cur))
+	}
+	agy, _ := cfgfile.ReadJSON(filepath.Join(h, ".gemini", "config", "mcp_config.json"))
+	am, _ := agy.Child("mcpServers")
+	if !am.Has("fs") {
+		t.Fatalf("antigravity = %s", mustJSON(agy))
 	}
 
 	// Editing fs rewrites it; removing it deletes it everywhere.

@@ -18,6 +18,7 @@ func TestExistingAndApply(t *testing.T) {
 	os.MkdirAll(filepath.Join(h, ".claude"), 0o755)
 	os.MkdirAll(filepath.Join(h, ".codex"), 0o755)
 	os.MkdirAll(filepath.Join(h, ".gemini"), 0o755)
+	os.MkdirAll(filepath.Join(h, ".gemini", "config"), 0o755)
 	os.WriteFile(filepath.Join(h, ".claude", "CLAUDE.md"), []byte("be brief\n"), 0o644)
 	os.WriteFile(filepath.Join(h, ".codex", "AGENTS.md"), []byte("be brief\n"), 0o644)
 	os.WriteFile(filepath.Join(h, ".gemini", "GEMINI.md"), []byte("other\n"), 0o644)
@@ -26,11 +27,15 @@ func TestExistingAndApply(t *testing.T) {
 	if len(ex) != 2 || ex[0].Name != "From Claude Code, Codex" || ex[1].Name != "From Gemini CLI" {
 		t.Fatalf("existing = %+v", ex)
 	}
-	if errs := Apply("one rule", map[string]bool{harness.Claude: true, harness.Gemini: true}); len(errs) > 0 {
+	if errs := Apply("one rule", map[string]bool{harness.Claude: true, harness.Gemini: true, harness.Antigravity: true}); len(errs) > 0 {
 		t.Fatal(errs)
 	}
 	sync := InSync("one rule")
-	if !sync[harness.Claude] || !sync[harness.Gemini] || sync[harness.Codex] {
+	if !sync[harness.Claude] || !sync[harness.Gemini] || !sync[harness.Antigravity] || sync[harness.Codex] {
 		t.Fatalf("in sync = %v", sync)
+	}
+	agy, _ := os.ReadFile(filepath.Join(h, ".gemini", "config", "AGENTS.md"))
+	if string(agy) != "one rule\n" {
+		t.Fatalf("antigravity instructions = %q", string(agy))
 	}
 }

@@ -49,7 +49,7 @@ func flushNote(text string) fyne.CanvasObject {
 // a page wider than the panel (MCP's columns, long log lines) would otherwise
 // grow the window, and Fyne never shrinks it back for the other tabs.
 func pageScroll(items ...fyne.CanvasObject) fyne.CanvasObject {
-	return container.NewScroll(container.New(layout.NewCustomPaddedLayout(4, 12, 4, 4), vbox(14, items...)))
+	return rememberScroll(panelTab, container.NewScroll(container.New(layout.NewCustomPaddedLayout(4, 12, 4, 4), vbox(14, items...))))
 }
 
 // vmid centres a cell vertically in its row and keeps it left-aligned.
@@ -237,7 +237,7 @@ func prefToggle(c homeColors, on, enabled bool, changed func(bool)) fyne.CanvasO
 // centred column that scrolls.
 func prefPage(header fyne.CanvasObject, blocks ...fyne.CanvasObject) fyne.CanvasObject {
 	items := append([]fyne.CanvasObject{container.New(layout.NewCustomPaddedLayout(2, 6, 4, 4), header)}, blocks...)
-	return container.NewVScroll(container.New(layout.NewCustomPaddedLayout(4, 12, 4, 4), container.New(colLayout{w: 720}, vbox(8, items...))))
+	return rememberScroll(panelTab, container.NewVScroll(container.New(layout.NewCustomPaddedLayout(4, 12, 4, 4), container.New(colLayout{w: 720}, vbox(8, items...)))))
 }
 
 // prefHeader is pageHeader for the centred column: the actions sit beside

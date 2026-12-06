@@ -16,13 +16,14 @@ var Home = func() string {
 
 // Names of the tools, as stored in CD-Switcher's config.
 const (
-	Claude   = "claude"   // Claude Code
-	Desktop  = "desktop"  // Claude Desktop
-	Codex    = "codex"    // OpenAI Codex CLI
-	Cursor   = "cursor"   // Cursor
-	OpenCode = "opencode" // OpenCode
-	Gemini   = "gemini"   // Gemini CLI
-	Qwen     = "qwen"     // Qwen Code
+	Claude      = "claude"      // Claude Code
+	Desktop     = "desktop"     // Claude Desktop
+	Codex       = "codex"       // OpenAI Codex CLI
+	Cursor      = "cursor"      // Cursor
+	OpenCode    = "opencode"    // OpenCode
+	Gemini      = "gemini"      // Gemini CLI
+	Qwen        = "qwen"        // Qwen Code
+	Antigravity = "antigravity" // Antigravity
 )
 
 // Title is the display name of a tool.
@@ -30,6 +31,7 @@ func Title(name string) string {
 	return map[string]string{
 		Claude: "Claude Code", Desktop: "Claude Desktop", Codex: "Codex",
 		Cursor: "Cursor", OpenCode: "OpenCode", Gemini: "Gemini CLI", Qwen: "Qwen Code",
+		Antigravity: "Antigravity",
 	}[name]
 }
 
@@ -67,10 +69,12 @@ func xdgConfig() string {
 }
 
 // CursorDir, GeminiDir, QwenDir and OpenCodeDir are each tool's user folder.
-func CursorDir() string   { return filepath.Join(Home(), ".cursor") }
-func GeminiDir() string   { return filepath.Join(Home(), ".gemini") }
-func QwenDir() string     { return filepath.Join(Home(), ".qwen") }
-func OpenCodeDir() string { return filepath.Join(xdgConfig(), "opencode") }
+func CursorDir() string            { return filepath.Join(Home(), ".cursor") }
+func GeminiDir() string            { return filepath.Join(Home(), ".gemini") }
+func QwenDir() string              { return filepath.Join(Home(), ".qwen") }
+func OpenCodeDir() string          { return filepath.Join(xdgConfig(), "opencode") }
+func AntigravityDir() string       { return filepath.Join(Home(), ".gemini", "antigravity") }
+func AntigravityConfigDir() string { return filepath.Join(Home(), ".gemini", "config") }
 
 // OpenCodeConfig is opencode.json, or opencode.jsonc when only that exists.
 func OpenCodeConfig() string {
@@ -84,7 +88,7 @@ func OpenCodeConfig() string {
 }
 
 // AgentsSkills is ~/.agents/skills, which Codex, Gemini CLI, Cursor,
-// OpenCode and Qwen Code all read.
+// OpenCode, Qwen Code and Antigravity all read.
 func AgentsSkills() string { return filepath.Join(Home(), ".agents", "skills") }
 
 // Installed reports whether a tool's user folder exists. desktopDir is Claude
@@ -105,6 +109,8 @@ func Installed(name, desktopDir string) bool {
 		return exists(GeminiDir())
 	case Qwen:
 		return exists(QwenDir())
+	case Antigravity:
+		return exists(AntigravityDir()) || exists(AntigravityConfigDir())
 	}
 	return false
 }

@@ -2,7 +2,7 @@
 // makes every tool see them.
 //
 // Master copies live in ~/.agents/skills, which Codex, Gemini CLI, Cursor,
-// OpenCode and Qwen Code read directly. Claude Code reads ~/.claude/skills,
+// OpenCode, Qwen Code and Antigravity read directly. Claude Code reads ~/.claude/skills,
 // so each skill also gets a symlink there.
 package skills
 

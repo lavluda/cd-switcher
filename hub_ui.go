@@ -44,13 +44,15 @@ func lowLabel(text string) *widget.Label {
 }
 
 func scrollTab(items ...fyne.CanvasObject) fyne.CanvasObject {
-	return container.NewVScroll(container.NewPadded(vbox(10, items...)))
+	return rememberScroll(panelTab, container.NewVScroll(container.NewPadded(vbox(10, items...))))
 }
 
 // showForm opens a sheet over the panel: a title, the fields in a
 // scrolling body, and Cancel and the confirm button pinned right under a
 // hairline, so a long form never hides behind its own buttons.
-func (a *app) showForm(title, confirm string, items []*widget.FormItem, size fyne.Size, done func()) {
+// If done returns an error, the error is shown and the sheet stays open so
+// the user does not lose what they typed.
+func (a *app) showForm(title, confirm string, items []*widget.FormItem, size fyne.Size, done func() error) {
 	win := a.panelWin
 	if win == nil {
 		return
@@ -76,7 +78,11 @@ func (a *app) showForm(title, confirm string, items []*widget.FormItem, size fyn
 		if it.HintText != "" {
 			parts = append(parts, lowLabel(it.HintText))
 		}
-		fields = append(fields, vbox(4, parts...))
+		block := vbox(4, parts...)
+		if it.Widget != nil && !it.Widget.Visible() {
+			block.Hide()
+		}
+		fields = append(fields, block)
 	}
 	body := container.New(layout.NewCustomPaddedLayout(2, 14, 24, 24), vbox(14, fields...))
 
@@ -94,8 +100,11 @@ func (a *app) showForm(title, confirm string, items []*widget.FormItem, size fyn
 	}
 	cancel := widget.NewButton("Cancel", closeSheet)
 	save := widget.NewButton(confirm, func() {
+		if err := done(); err != nil {
+			notifyErr(title, err)
+			return
+		}
 		closeSheet()
-		done()
 	})
 	save.Importance = widget.HighImportance
 	foot := container.New(layout.NewCustomPaddedLayout(12, 14, 24, 24), container.NewHBox(layout.NewSpacer(), cancel, save))
@@ -223,8 +232,21 @@ func (a *app) providerRow(c homeColors, tool string, p provider.Provider, inUse 
 		right = append(right, homeBtn(c, "Use", true, func() { a.runOp(func() error { return a.doProviderUse(tool, id) }) }))
 	}
 	if p.ID != "" {
+		var testBtn *payButton
+		testBtn = newPayButton("Test", c.blueText, color.Transparent, nil, c.fill2, 11.5, false, 3, 6, 10, func() {
+			testBtn.label = "Testing…"
+			testBtn.fg = c.label2
+			testBtn.Refresh()
+			a.probeProvider(p, func() {
+				fyne.Do(func() {
+					testBtn.label = "Test"
+					testBtn.fg = c.blueText
+					testBtn.Refresh()
+				})
+			})
+		})
 		right = append(right,
-			homeLink(c, "Test", func() { a.probeProvider(p) }),
+			container.NewCenter(testBtn),
 			homeLink(c, "Edit", func() { a.providerForm(tool, p) }),
 			homeRedLink(c, "Remove", func() { a.runOp(func() error { return a.doProviderDelete(p.ID) }) }),
 		)
@@ -348,14 +370,19 @@ func (a *app) providerForm(tool string, p provider.Provider) {
 	if p.ID != "" {
 		title = "Edit " + p.Name
 	}
-	a.showForm(title, "Save", items, fyne.NewSize(520, 0), func() {
+	a.showForm(title, "Save", items, fyne.NewSize(520, 0), func() error {
 		next := p
 		next.Name, next.BaseURL, next.Model = strings.TrimSpace(name.Text), strings.TrimSpace(base.Text), strings.TrimSpace(model.Text)
+		if next.Name == "" {
+			return fmt.Errorf("a provider needs a name")
+		}
+		if tool == harness.Codex && next.BaseURL == "" {
+			return fmt.Errorf("a Codex provider needs a base URL")
+		}
 		if tool == harness.Claude {
 			env, err := parseEnvLines(extra.Text)
 			if err != nil {
-				notifyErr("Provider not saved", err)
-				return
+				return err
 			}
 			next.Env = env
 			next.KeyVar = keyVarOf(keyVar.Selected)
@@ -364,6 +391,7 @@ func (a *app) providerForm(tool string, p provider.Provider) {
 		}
 		k := key.Text
 		a.runOp(func() error { return a.doProviderSave(next, k) })
+		return nil
 	})
 }
 
@@ -431,7 +459,45 @@ func (a *app) mcpForm(s mcp.Server, oldName string) {
 	if oldName != "" {
 		title = "Edit " + oldName
 	}
-	a.showForm(title, "Save", items, fyne.NewSize(560, 0), func() {
+	syncVisibility := func(selected string) {
+		isLocal := selected == local
+		if isLocal {
+			command.Show()
+			args.Show()
+			env.Show()
+			url.Hide()
+			headers.Hide()
+		} else {
+			command.Hide()
+			args.Hide()
+			env.Hide()
+			url.Show()
+			headers.Show()
+		}
+	}
+	syncVisibility(kind.Selected)
+	kind.OnChanged = func(selected string) {
+		syncVisibility(selected)
+		// Re-open or refresh the form blocks when type changes
+		if a.panelWin != nil && len(a.panelWin.Canvas().Overlays().List()) > 0 {
+			s.Name = name.Text
+			s.Command = command.Text
+			s.Args = strings.Split(args.Text, "\n")
+			s.URL = url.Text
+			if selected == sse {
+				s.Transport = "sse"
+			} else if selected == http {
+				s.Transport = "http"
+			} else {
+				s.Transport = ""
+				s.URL = ""
+			}
+			top := a.panelWin.Canvas().Overlays().Top()
+			a.panelWin.Canvas().Overlays().Remove(top)
+			a.mcpForm(s, oldName)
+		}
+	}
+	a.showForm(title, "Save", items, fyne.NewSize(560, 0), func() error {
 		next := mcp.Server{Name: strings.TrimSpace(name.Text), Enabled: s.Enabled}
 		if kind.Selected == local {
 			next.Command = strings.TrimSpace(command.Text)
@@ -442,8 +508,7 @@ func (a *app) mcpForm(s mcp.Server, oldName string) {
 			}
 			e, err := parseEnvLines(env.Text)
 			if err != nil {
-				notifyErr("MCP server not saved", err)
-				return
+				return err
 			}
 			if len(e) > 0 {
 				next.Env = e
@@ -462,7 +527,11 @@ func (a *app) mcpForm(s mcp.Server, oldName string) {
 				}
 			}
 		}
+		if err := next.Valid(); err != nil {
+			return err
+		}
 		a.runOp(func() error { return a.doMCPSave(next, oldName) })
+		return nil
 	})
 }
 
@@ -470,11 +539,10 @@ func (a *app) mcpPasteForm() {
 	text := widget.NewMultiLineEntry()
 	text.SetPlaceHolder(`{"mcpServers": {"name": {"command": "npx", "args": ["-y", "pkg"]}}}`)
 	text.SetMinRowsVisible(10)
-	a.showForm("Paste MCP JSON", "Add", []*widget.FormItem{widget.NewFormItem("", text)}, fyne.NewSize(600, 0), func() {
+	a.showForm("Paste MCP JSON", "Add", []*widget.FormItem{widget.NewFormItem("", text)}, fyne.NewSize(600, 0), func() error {
 		servers, err := mcp.ParsePasted(text.Text)
 		if err != nil {
-			notifyErr("Nothing added", err)
-			return
+			return err
 		}
 		a.runOp(func() error {
 			for _, s := range servers {
@@ -488,6 +556,7 @@ func (a *app) mcpPasteForm() {
 			}
 			return nil
 		})
+		return nil
 	})
 }
 
@@ -502,7 +571,7 @@ func (a *app) skillsTabContent() fyne.CanvasObject {
 	}
 	a.mu.Unlock()
 
-	header := prefHeader(c, "Skills", "Installed once in ~/.agents/skills, which Codex, Gemini CLI, Cursor, OpenCode and Qwen Code read, and linked into ~/.claude/skills for Claude Code.",
+	header := prefHeader(c, "Skills", "Installed once in ~/.agents/skills, which Codex, Gemini CLI, Cursor, OpenCode, Qwen Code and Antigravity read, and linked into ~/.claude/skills for Claude Code.",
 		homeBtn(c, "From folder…", false, func() { a.runOp(a.doSkillInstallFolder) }),
 		homeBtn(c, "From zip…", false, func() { a.runOp(a.doSkillInstallZip) }),
 		homeBtn(c, "From GitHub…", true, func() {
@@ -510,9 +579,13 @@ func (a *app) skillsTabContent() fyne.CanvasObject {
 			src.SetPlaceHolder("anthropics/skills/skills/pdf")
 			a.showForm("Install skills from GitHub", "Install", []*widget.FormItem{
 				widget.NewFormItem("Repository path", src),
-			}, fyne.NewSize(520, 0), func() {
-				s := src.Text
+			}, fyne.NewSize(520, 0), func() error {
+				s := strings.TrimSpace(src.Text)
+				if _, err := skills.ParseSource(s); err != nil {
+					return err
+				}
 				a.runOp(func() error { return a.doSkillInstall(s) })
+				return nil
 			})
 		}))
 
@@ -623,9 +696,13 @@ func (a *app) instructionsForm(e instructions.Entry) {
 	a.showForm(title, "Save", []*widget.FormItem{
 		widget.NewFormItem("Name", name),
 		widget.NewFormItem("Text", body),
-	}, fyne.NewSize(680, 520), func() {
+	}, fyne.NewSize(680, 520), func() error {
+		if strings.TrimSpace(name.Text) == "" {
+			return fmt.Errorf("give the instructions a name")
+		}
 		next := instructions.Entry{ID: e.ID, Name: strings.TrimSpace(name.Text), Body: body.Text}
 		a.runOp(func() error { return a.doInstrSave(next) })
+		return nil
 	})
 }
 
@@ -684,17 +761,17 @@ func (a *app) codexMenuItems() []*fyne.MenuItem {
 			items = append(items, dimItem(head))
 		}
 		if e.quota.Session.Seconds > 0 {
-			items = append(items, gaugeItem(fmt.Sprintf("Session %.0f%% · resets %s", e.quota.Session.Percent, e.quota.Session.ResetsAt.Local().Format("3:04pm")), e.quota.Session.Percent, a.onTrayTap))
+			items = append(items, a.gaugeItem(fmt.Sprintf("Session %.0f%% · resets %s", e.quota.Session.Percent, e.quota.Session.ResetsAt.Local().Format("3:04pm")), e.quota.Session.Percent, a.onTrayTap))
 		}
 		if e.quota.Weekly.Seconds > 0 {
-			items = append(items, gaugeItem(fmt.Sprintf("Weekly %.0f%% · resets %s", e.quota.Weekly.Percent, e.quota.Weekly.ResetsAt.Local().Format("Mon Jan 2")), e.quota.Weekly.Percent, a.onTrayTap))
+			items = append(items, a.gaugeItem(fmt.Sprintf("Weekly %.0f%% · resets %s", e.quota.Weekly.Percent, e.quota.Weekly.ResetsAt.Local().Format("Mon Jan 2")), e.quota.Weekly.Percent, a.onTrayTap))
 		}
 	}
 	if !cp.fetchedAt.IsZero() && !cp.quota.Unlimited {
 		if len(items) > 0 {
 			items = append(items, fyne.NewMenuItemSeparator())
 		}
-		items = append(items, gaugeItem(fmt.Sprintf("Copilot premium %.0f%% · %d left", cp.quota.Percent, cp.quota.Remaining), cp.quota.Percent, a.onTrayTap))
+		items = append(items, a.gaugeItem(fmt.Sprintf("Copilot premium %.0f%% · %d left", cp.quota.Percent, cp.quota.Remaining), cp.quota.Percent, a.onTrayTap))
 	}
 	return items
 }
@@ -738,6 +815,11 @@ func (a *app) toolMenuItems() []*fyne.MenuItem {
 	}
 	if harness.Installed(harness.Codex, "") {
 		it := fyne.NewMenuItem("Open Codex", func() { a.openInTerminal("codex") })
+		it.Icon = theme.ComputerIcon()
+		items = append(items, it)
+	}
+	if harness.Installed(harness.Antigravity, "") {
+		it := fyne.NewMenuItem("Open Antigravity", func() { a.openAntigravity() })
 		it.Icon = theme.ComputerIcon()
 		items = append(items, it)
 	}

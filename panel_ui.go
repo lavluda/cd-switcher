@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"image/color"
 	"strings"
 	"time"
@@ -12,8 +13,8 @@ import (
 	"fyne.io/systray"
 
 	"github.com/lavluda/cd-switcher/internal/agents"
+	"github.com/lavluda/cd-switcher/internal/profile"
 	"github.com/lavluda/cd-switcher/internal/sessionlog"
-	"github.com/lavluda/cd-switcher/internal/usage"
 )
 
 const (
@@ -40,17 +41,53 @@ func (a *app) ensurePanel() {
 	w.Resize(fyne.NewSize(panelW, panelH))
 	w.SetFixedSize(true)
 	w.SetContent(a.panelContent())
+	w.Canvas().SetOnTypedKey(func(e *fyne.KeyEvent) {
+		// Without a tray icon, hiding the only window would strand the app.
+		if e.Name == fyne.KeyEscape && !a.noTray {
+			a.hidePanel()
+		}
+	})
+	w.Hide()
+	a.panelWin = w
+	a.desk.SetSystemTrayWindow(w)
+	// After SetSystemTrayWindow, which installs its own w.Hide intercept.
 	w.SetCloseIntercept(a.hidePanel) // not w.Hide: off macOS panelOpen is the only record that it closed
 	if a.noTray {
 		// No icon to reopen it from: closing the only window ends the app.
 		w.SetCloseIntercept(a.fyneApp.Quit)
 	}
-	w.Hide()
-	a.panelWin = w
-	a.desk.SetSystemTrayWindow(w)
 	systray.SetOnTapped(a.onTrayTap)
-	// Right-click keeps a short fallback. The left click is the panel.
-	a.desk.SetSystemTrayMenu(fyne.NewMenu(panelTitle, fyne.NewMenuItem("Open", a.onTrayTap)))
+}
+
+// setTrayMenu sets the right-click fallback menu. It is rebuilt with the rest
+// of the tray, so the update row and the freest account stay current.
+func (a *app) setTrayMenu(profiles []profile.Profile, activeID string, hasActive bool) {
+	if a.panelWin == nil {
+		return
+	}
+	a.mu.Lock()
+	parallel := a.cfg.IsParallel()
+	a.mu.Unlock()
+	items := []*fyne.MenuItem{
+		fyne.NewMenuItem("Open CD Switcher", a.onTrayTap),
+		fyne.NewMenuItem("Refresh Usage", a.refreshAll),
+	}
+	if it, ok := a.freestMenuItem(profiles, activeID, hasActive, parallel); ok {
+		items = append(items, it)
+	}
+	items = append(items, a.updateMenuItem(),
+		fyne.NewMenuItemSeparator(),
+		fyne.NewMenuItem("Quit", func() { a.fyneApp.Quit() }))
+	// Resetting the native menu closes it if open, so only do it on a change.
+	var key strings.Builder
+	for _, it := range items {
+		fmt.Fprintf(&key, "%s|%t\n", it.Label, it.Disabled)
+	}
+	if key.String() == a.trayMenuKey {
+		return
+	}
+	a.trayMenuKey = key.String()
+	a.desk.SetSystemTrayMenu(fyne.NewMenu(panelTitle, items...))
 }
 
 func (a *app) onTrayTap() {
@@ -130,8 +167,8 @@ func (a *app) limitDetails(id string) (session, week float64, sessionAt, weekAt 
 			return e.stats.FiveHour.Utilization, e.stats.SevenDay.Utilization, e.stats.FiveHour.ResetsAt, e.stats.SevenDay.ResetsAt, false, true
 		}
 	}
-	samples, err := usage.LoadHistory(a.historyPath(id))
-	if err != nil || len(samples) == 0 {
+	samples := a.cachedHistory(id)
+	if len(samples) == 0 {
 		return 0, 0, time.Time{}, time.Time{}, false, false
 	}
 	last := samples[len(samples)-1]

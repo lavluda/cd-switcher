@@ -90,8 +90,8 @@ picking an account quits, swaps, and relaunches.
 on the General tab. Claude has to accept a second process; if a window does not stay
 open, switch back to one account.
 
-Control-Option-S opens the next account (macOS only). The tray menu can also switch to,
-or open, the account with the most session room left.
+Control-Option-S opens the next account (macOS only). Right-clicking the tray
+icon can also switch to, or open, the account with the most session room left.
 
 ## Tabs
 
@@ -105,12 +105,12 @@ weekly limit reaches 80% (or 70% or 90%); the notice stays quiet until that
 window resets, or until usage falls back under the line. Choose Off to
 silence it.
 
-**Manage Profiles** — two toggles:
+**Switching** — auto-switch and how accounts appear:
 
-- **Show Multiple Profiles** draws one compact colored swatch per profile in
-  the menu bar, with a ring around the active one, instead of a single app
-  icon. Takes effect with more than one profile.
-- **Enable Auto-Switch** switches away from the active account the moment its
+- **Show every account in the menu bar** draws one compact colored swatch per
+  account, with a ring around the active one, instead of a single app icon.
+  Takes effect with more than one account.
+- **Switch accounts automatically** switches away from the active account the moment its
   session usage reaches the chosen percent, to the account with the most room
   left or, if you prefer, the one whose weekly limit resets soonest (so that
   allowance is spent before it expires). "Skip in auto-switch" on an account
@@ -127,8 +127,8 @@ rename, and remove actions.
 CD-Switcher also looks after the command-line tools you use next to Claude
 Desktop. Each one has a tab in the panel.
 
-**Usage.** Today, the last 7 or the last 30 days of Claude Code and Codex
-use, read from the session logs both tools keep on this machine: estimated
+**Usage.** Today, the last 7 or the last 30 days of Claude Code, Codex, OpenCode
+and Antigravity use, read from local session logs and databases on this machine: estimated
 cost at API list prices, requests, tokens and cache hits, a chart by hour or
 day (click a figure to chart it), and tables by model and by project. Those
 logs are only read; nothing leaves the machine. Cursor does not keep a token
@@ -149,14 +149,17 @@ account's session and weekly limits there after every reply; CD-Switcher
 records them and then runs the statusline you already had, so nothing
 changes on screen. Meters then stay current without polling Anthropic.
 
-**Codex & Copilot.** Save the Codex login you use now, or sign in to another
+**Codex, Copilot & Antigravity.** Save the Codex login you use now, or sign in to another
 ChatGPT account (Codex opens your browser). Switching swaps
 `~/.codex/auth.json` under Codex's own lock, or the Keychain item when Codex
 is set to keep its login there; restart running `codex` sessions
 afterwards. Each account shows its session and weekly limits, and
 auto-switch moves Codex to the account with the most room too. When a GitHub
 Copilot editor plugin is signed in on this Mac, its premium-request
-allowance shows up as well.
+allowance shows up as well. For Google Antigravity, live rate limits and quota
+meters for Gemini Models, Claude/GPT models, and Gemini 4 Argon are fetched from the
+local language server daemon, alongside session tokens, cache hits, and estimated costs
+parsed from local session transcripts.
 
 **Providers.** Point Claude Code or Codex at another model API: OpenRouter,
 Bedrock, Vertex, Microsoft Foundry, a local Ollama, LM Studio, llama.cpp or vLLM server, or any
@@ -169,19 +172,19 @@ the line out, and four Claude Code switches: hide Claude attribution, tool
 search, auto-update, and the artifact tool.
 
 **MCP.** One list of MCP servers, written into Claude Code, Claude Desktop,
-Codex, Cursor, OpenCode and Gemini CLI in each one's own format. On first
+Codex, Cursor, OpenCode, Gemini CLI and Antigravity in each one's own format. On first
 start CD-Switcher reads in the servers those tools already have. Tick a tool
 to add a server there; untick to remove it. An entry is rewritten only when
 you edit it, so tool-specific options in it survive.
 
 **Skills.** Install skills from a GitHub path (for example
 `anthropics/skills/skills/pdf`), a zip or a local folder. They go to `~/.agents/skills`,
-which Codex, Gemini CLI, Cursor, OpenCode and Qwen Code read, and are linked
+which Codex, Gemini CLI, Cursor, OpenCode, Qwen Code and Antigravity read, and are linked
 into `~/.claude/skills` for Claude Code. "Share with every tool" does the same
 for a skill that only Claude Code had.
 
 **Instructions.** One set of global instructions written to `CLAUDE.md`,
-`AGENTS.md`, `GEMINI.md` and `QWEN.md` for the tools you tick. Your existing
+`AGENTS.md`, `GEMINI.md`, `QWEN.md` and `~/.gemini/config/AGENTS.md` for the tools you tick. Your existing
 files are read in on first start; nothing is written until you choose Use.
 
 **Agent inbox.** Turn it on in General and the menu lists your Claude Code,
@@ -199,8 +202,9 @@ trust new hooks once: run `/hooks` in Codex after turning the inbox on.
 Cursor has no permission hook, so a Cursor session stays "working" until it
 finishes. OpenCode picks up the plugin the next time it starts.
 
-**Terminal and links.** "Open Claude Code", "Open Codex" and "Open OpenCode"
-in the menu start the CLI in your terminal app (General). Export writes
+**Terminal and links.** The Open in Terminal buttons at the bottom of Home
+start Claude Code, Codex or OpenCode in your terminal app, or activate
+Antigravity; only the tools installed on this machine get a button. Export writes
 providers, MCP servers,
 skills and instructions to a file for another Mac; accounts and API keys are
 never exported. `cdswitcher://v1/import?resource=provider|mcp|skill` links
@@ -221,14 +225,15 @@ window instead (see [Install](#install)).
   and (on macOS and Linux) asks once whether to open CD-Switcher at login
   (on Linux, through an entry in `~/.config/autostart`). The General tab
   can change that answer later.
-- **Add account…** quits Claude, saves the current account, and opens a fresh
-  login. Sign into the other account, then choose **Save this account**.
-- Click any profile in the menu to switch to it.
+- **Add account** quits Claude, saves the current account, and opens a fresh
+  login. Sign into the other account, then choose **Save account** on Home.
+  **Cancel** there drops the new login and switches back.
+- Click **Switch** next to an account on Home or the Accounts tab to switch to it.
 
 ### Usage stats
 
-Each profile shows a compact usage line — e.g. `42% of session · resets
-3:00pm` — under its entry in the tray dropdown. The **Accounts** tab shows every
+Home shows the active account's session and weekly limits, with a compact
+line for each other account. The **Accounts** tab shows every
 limit window Claude returns (session, week, and model windows such as Opus),
 extra usage as real spend, and token totals when the usage response includes
 them. Claude's plan API reports how full each limit is, not a token ledger,
@@ -293,6 +298,22 @@ requests go to the relevant account provider when those features are enabled.
 Update checks fetch public release metadata from GitHub. See
 [Safety notes](#safety-notes) for how local account data is handled.
 
+### macOS release
+
+The macOS build runs on the maintainer's Mac, not in GitHub Actions, so the
+Developer ID key never leaves that machine. Pushing a `vX.Y.Z` tag builds
+Linux and Windows in CI; then run:
+
+```sh
+scripts/release-macos.sh vX.Y.Z              # add --no-upload to only build dist/
+```
+
+It builds the tagged commit in a temporary worktree, signs and notarizes a
+universal `.dmg`, uploads it to the release and updates the
+`lavluda/homebrew-tap` cask. Credentials are read from `~/.dbhome/apple.env`
+(override with `CDS_APPLE_ENV_FILE`): `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
+`APPLE_PASSWORD` (app-specific password) and `APPLE_TEAM_ID`.
+
 ### Windows release setup
 
 1. Apply to [SignPath Foundation](https://signpath.org/). After approval, link
@@ -338,7 +359,5 @@ Update checks fetch public release metadata from GitHub. See
 - Switch accounts is the default. Side by side is the other mode on the General tab.
 - Update notifications work from v0.2.0 on: earlier binaries were built
   without a stamped version, so they never report themselves as behind.
-- A Developer ID signature and notarization run on release when
-  `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_NOTARY_KEY`,
-  `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` are set on the repo.
-  Without them the disk image stays ad-hoc signed.
+- macOS releases are signed with a Developer ID and notarized (see
+  [macOS release](#macos-release)).

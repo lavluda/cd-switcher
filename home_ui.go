@@ -1,10 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,9 +14,10 @@ import (
 	"fyne.io/fyne/v2/layout"
 
 	"github.com/lavluda/cd-switcher/internal/agents"
-	"github.com/lavluda/cd-switcher/internal/claude"
+	"github.com/lavluda/cd-switcher/internal/antigravity"
 	"github.com/lavluda/cd-switcher/internal/harness"
 	"github.com/lavluda/cd-switcher/internal/profile"
+	"github.com/lavluda/cd-switcher/internal/secret"
 	"github.com/lavluda/cd-switcher/internal/sessionlog"
 	"github.com/lavluda/cd-switcher/internal/uitheme"
 	"github.com/lavluda/cd-switcher/internal/usage"
@@ -71,6 +72,16 @@ var homeRanges = []string{"7 days", "30 days", "Month"}
 // is Home. It resets to Home each time the panel opens.
 var panelTab string
 
+var tabScrolls = map[string]*container.Scroll{}
+
+func rememberScroll(key string, s *container.Scroll) *container.Scroll {
+	if prev, ok := tabScrolls[key]; ok && prev != nil {
+		s.Offset = prev.Offset
+	}
+	tabScrolls[key] = s
+	return s
+}
+
 func (a *app) redrawPanel() {
 	if a.panelWin != nil {
 		a.panelWin.SetContent(a.panelContent())
@@ -86,16 +97,18 @@ func (a *app) panelContent() fyne.CanvasObject {
 	profiles := append([]profile.Profile(nil), a.cfg.Profiles...)
 	active, hasActive := a.cfg.Active()
 	pending := a.pendingLogin
+	busy := a.busy
 	parallel := a.cfg.IsParallel()
 	codexAccts := append([]profile.CodexAccount(nil), a.cfg.CodexAccounts...)
 	activeCodex := a.cfg.ActiveCodex
 	sessions := append([]agents.Session(nil), a.agentSessions...)
 	autoSwitch := a.cfg.AutoSwitchOnLimit
 	autoSwitchAt := a.cfg.AutoSwitchPercent()
+	claudeMissing := a.sw == nil
 	a.mu.Unlock()
 
 	if panelTab != "" {
-		return homeFrame(c, container.NewBorder(container.New(layout.NewCustomPaddedLayout(0, 8, 0, 0), a.homeToolbar(c, pending, sessions)), nil, nil, nil, a.panelPage(panelTab)))
+		return homeFrame(c, container.NewBorder(container.New(layout.NewCustomPaddedLayout(0, 8, 0, 0), a.homeToolbar(c, pending, busy, sessions)), nil, nil, nil, a.panelPage(panelTab)))
 	}
 
 	a.statsMu.Lock()
@@ -103,22 +116,20 @@ func (a *app) panelContent() fyne.CanvasObject {
 	for k, v := range a.codexCache {
 		codexCache[k] = v
 	}
+	agEntry := a.antigravity
 	var lastSync time.Time
 	var email, plan string
+	var statsErr error
 	if hasActive && a.statsCache != nil {
 		if e, ok := a.statsCache[active.ID]; ok {
-			lastSync, email, plan = e.fetchedAt, e.email, e.plan
+			lastSync, email, plan, statsErr = e.fetchedAt, e.email, e.plan, e.err
 		}
 	}
 	a.statsMu.Unlock()
 
-	running := map[string]bool{}
+	var running map[string]bool
 	if parallel {
-		if dirs, err := claude.RunningDataDirs(); err == nil {
-			for _, d := range dirs {
-				running[d] = true
-			}
-		}
+		running = a.cachedParallelRunning()
 	}
 
 	u := &a.usage
@@ -142,10 +153,10 @@ func (a *app) panelContent() fyne.CanvasObject {
 	session, week, sessionAt, weekAt, fromHistory, known := a.limitDetails(active.ID)
 
 	top := vbox(12,
-		a.homeToolbar(c, pending, sessions),
+		a.homeToolbar(c, pending, busy, sessions),
 		container.New(bentoCols{widths: []float32{0, 330}, gap: 12, minH: 190},
-			a.homeActiveCard(c, active, hasActive, email, plan, session, week, sessionAt, weekAt, fromHistory, known),
-			a.homeAccountsCard(c, profiles, active.ID, hasActive, parallel, running, codexAccts, activeCodex, codexCache, autoSwitch, autoSwitchAt),
+			a.homeActiveCard(c, activeState{active, hasActive, pending, parallel, claudeMissing, statsErr}, email, plan, session, week, sessionAt, weekAt, fromHistory, known),
+			a.homeAccountsCard(c, profiles, active.ID, hasActive, parallel, busy, running, codexAccts, activeCodex, codexCache, agEntry, autoSwitch, autoSwitchAt),
 		),
 	)
 	mid := container.New(bentoCols{widths: []float32{0, 330}, gap: 12},
@@ -269,9 +280,10 @@ func resetAt(t time.Time, now time.Time, countdown bool) string {
 
 // ---------- toolbar and footer ----------
 
-func (a *app) homeToolbar(c homeColors, pending bool, sessions []agents.Session) fyne.CanvasObject {
+func (a *app) homeToolbar(c homeColors, pending, busy bool, sessions []agents.Session) fyne.CanvasObject {
+	saveInBar := pending && panelTab != "" // on Home the account card has Save and Cancel
 	brand := container.New(layout.NewCustomPaddedHBoxLayout(8), payBrandBadge())
-	if !pending {
+	if !saveInBar {
 		// Save account takes the name's room, or the tabs would not fit.
 		brand.Add(container.NewCenter(homeText("CD Switcher", 14, true, c.label)))
 	}
@@ -305,17 +317,26 @@ func (a *app) homeToolbar(c homeColors, pending bool, sessions []agents.Session)
 		inbox = fmt.Sprintf("Inbox %d", live)
 	}
 	right := container.New(layout.NewCustomPaddedHBoxLayout(6))
-	if pending {
+	if saveInBar {
 		right.Add(homeBtn(c, "Save account", true, func() { a.runOp(a.doSaveAccount) }))
 	}
-	if a.statsRefreshing.Load() || a.usage.scanning.Load() {
+	if busy {
+		right.Add(container.NewCenter(newPayButton("Working…", c.label2, c.fill, nil, c.fill, 11.5, true, 5, 12, 14, nil)))
+	} else if a.statsRefreshing.Load() || a.usage.scanning.Load() {
 		right.Add(container.NewCenter(newPayButton("↻ Refreshing…", c.label2, c.fill, nil, c.fill, 11.5, true, 5, 12, 14, nil)))
 	} else {
 		right.Add(homeBtn(c, "↻ Refresh", false, a.refreshAll))
 	}
-	// Every page is a tab now, so there is no Settings button; the inbox
-	// switch lives on General.
-	right.Add(homeBtn(c, inbox, false, func() { panelTab = "General"; a.redrawPanel() }))
+	// Inbox shows the Recent sessions card on Home. Until the inbox is
+	// turned on it opens General, where the switch is.
+	right.Add(homeBtn(c, inbox, false, func() {
+		if inboxInstalled() {
+			panelTab = ""
+		} else {
+			panelTab = "General"
+		}
+		a.redrawPanel()
+	}))
 
 	// The drag handle sits behind the toolbar, so its gaps and the brand move the window.
 	return container.NewStack(&panelDrag{}, container.NewBorder(nil, nil, brand, right, container.NewCenter(navStrip)))
@@ -328,27 +349,33 @@ func (a *app) refreshAll() {
 		a.usage.scanner = sessionlog.NewScanner()
 	}
 	a.usage.scannedAt = time.Time{}
+	a.usage.cursorAt = time.Time{}
+	a.usage.opencodeAt = time.Time{}
+	a.usage.antigravityAt = time.Time{}
 	a.scanUsage()
-	a.statsRefreshing.Store(true) // set now so the redraw below shows the busy state
+	go a.refreshStats(0)
 	a.redrawPanel()
-	go func() {
-		a.statsRefreshing.Store(false)
-		a.refreshStats(0)
-		for a.usage.scanning.Load() {
-			time.Sleep(100 * time.Millisecond)
-		}
-		fyne.Do(a.redrawSettings)
-	}()
 }
 
 func (a *app) homeFooter(c homeColors, lastSync time.Time) fyne.CanvasObject {
 	launch := func(label, cmd string) fyne.CanvasObject {
 		return homeBtn(c, label, false, func() { a.hidePanel(); a.openInTerminal(cmd) })
 	}
-	left := container.New(layout.NewCustomPaddedHBoxLayout(6),
-		container.NewCenter(homeText("Open in Terminal", 11.5, false, c.label2)),
-		launch("Claude Code", "claude"), launch("Codex", "codex"), launch("OpenCode", "opencode"),
-	)
+	buttons := []fyne.CanvasObject{container.NewCenter(homeText("Open in Terminal", 11.5, false, c.label2))}
+	for _, t := range []struct{ name, label, cmd string }{
+		{harness.Claude, "Claude Code", "claude"}, {harness.Codex, "Codex", "codex"}, {harness.OpenCode, "OpenCode", "opencode"},
+	} {
+		if harness.Installed(t.name, "") {
+			buttons = append(buttons, launch(t.label, t.cmd))
+		}
+	}
+	if len(buttons) == 1 {
+		buttons = buttons[:0] // no CLI installed: drop the caption too
+	}
+	if harness.Installed(harness.Antigravity, "") {
+		buttons = append(buttons, homeBtn(c, "Antigravity", false, func() { a.hidePanel(); a.openAntigravity() }))
+	}
+	left := container.New(layout.NewCustomPaddedHBoxLayout(6), buttons...)
 
 	sync := "Not synced yet"
 	dot := c.label2
@@ -370,8 +397,37 @@ func (a *app) homeFooter(c homeColors, lastSync time.Time) fyne.CanvasObject {
 
 // ---------- active account ----------
 
-func (a *app) homeActiveCard(c homeColors, active profile.Profile, hasActive bool, email, plan string,
+// activeState is what the active-account card needs beyond the limits.
+type activeState struct {
+	active        profile.Profile
+	hasActive     bool
+	pending       bool // Add account is waiting for the new login to be saved
+	parallel      bool
+	claudeMissing bool  // Claude Desktop's data directory was not found
+	statsErr      error // last limits fetch error for the active account
+}
+
+func (a *app) homeActiveCard(c homeColors, st activeState, email, plan string,
 	session, week float64, sessionAt, weekAt time.Time, fromHistory, known bool) fyne.CanvasObject {
+
+	active, hasActive := st.active, st.hasActive
+	if st.claudeMissing {
+		return homeCard(c, 16, 20, vbox(14,
+			vbox(4, homeText("Claude Desktop not found", 15, true, c.label),
+				homeText("Install Claude Desktop and sign in once, then choose Retry.", 12, false, c.label2)),
+			container.NewHBox(homeBtn(c, "Retry", true, func() { a.runOp(a.doRetryClaude) }))))
+	}
+	if st.pending {
+		btns := container.New(layout.NewCustomPaddedHBoxLayout(8),
+			homeBtn(c, "Save account", true, func() { a.runOp(a.doSaveAccount) }))
+		if !st.parallel {
+			btns.Add(homeBtn(c, "Cancel", false, func() { a.runOp(a.doCancelAdd) }))
+		}
+		return homeCard(c, 16, 20, vbox(14,
+			container.New(layout.NewCustomPaddedHBoxLayout(8), homeText("Adding an account", 15, true, c.label), homePill("Not saved", c.label2, c.fill)),
+			homeText("Sign in to the other account in Claude Desktop, then choose Save account.", 12, false, c.label2),
+			container.NewHBox(btns)))
+	}
 
 	title, sub := "No account", "Use Add account on the Accounts tab to capture one"
 	if hasActive {
@@ -384,11 +440,15 @@ func (a *app) homeActiveCard(c homeColors, active profile.Profile, hasActive boo
 			sub += " · " + strings.ToUpper(plan[:1]) + plan[1:] + " plan"
 		}
 	}
+	titleRow := container.New(layout.NewCustomPaddedHBoxLayout(8), homeText(title, 15, true, c.label))
+	if hasActive {
+		titleRow.Add(homePill("Active", c.greenText, c.greenBg))
+	}
 	head := container.NewBorder(nil, nil,
 		container.New(layout.NewCustomPaddedHBoxLayout(10),
 			avatarCircle(profileInitials(title), color.White, c.blue, 38),
 			vbox(1,
-				container.New(layout.NewCustomPaddedHBoxLayout(8), homeText(title, 15, true, c.label), homePill("Active", c.greenText, c.greenBg)),
+				titleRow,
 				homeText(clip(sub, 52), 12, false, c.label2),
 			)),
 		a.homePaceLine(c, active, hasActive, sessionAt, known),
@@ -404,6 +464,16 @@ func (a *app) homeActiveCard(c homeColors, active profile.Profile, hasActive boo
 		)
 	} else {
 		meters = homeText("Limits appear after the next refresh.", 12, false, c.label2)
+		switch {
+		case !hasActive:
+			meters = layout.NewSpacer()
+		case errors.Is(st.statsErr, secret.ErrKeychain):
+			meters = vbox(4,
+				homeText("Limits need access to “Claude Safe Storage” in your Keychain.", 12, false, c.redText),
+				homeText("In Keychain Access, open that item’s Access Control, allow cd-switcher, then Refresh.", 12, false, c.label2))
+		case st.statsErr != nil:
+			meters = homeText("Couldn't read limits: "+clip(st.statsErr.Error(), 70), 12, false, c.redText)
+		}
 	}
 	return homeCard(c, 16, 20, vbox(18, head, meters))
 }
@@ -414,8 +484,8 @@ func (a *app) homePaceLine(c homeColors, active profile.Profile, hasActive bool,
 	if !hasActive || !known {
 		return layout.NewSpacer()
 	}
-	samples, err := usage.LoadHistory(a.historyPath(active.ID))
-	if err != nil {
+	samples := a.cachedHistory(active.ID)
+	if len(samples) == 0 {
 		return layout.NewSpacer()
 	}
 	eta, ok := usage.ForecastSession(samples, time.Now(), resetsAt)
@@ -453,10 +523,14 @@ func (a *app) homeLimit(c homeColors, title string, usedPct float64, resets time
 
 // ---------- other accounts ----------
 
-func (a *app) homeAccountsCard(c homeColors, profiles []profile.Profile, activeID string, hasActive, parallel bool, running map[string]bool,
-	codexAccts []profile.CodexAccount, activeCodex string, codexCache map[string]codexEntry, autoSwitch bool, autoAt int) fyne.CanvasObject {
+func (a *app) homeAccountsCard(c homeColors, profiles []profile.Profile, activeID string, hasActive, parallel, busy bool, running map[string]bool,
+	codexAccts []profile.CodexAccount, activeCodex string, codexCache map[string]codexEntry, agEntry antigravityEntry, autoSwitch bool, autoAt int) fyne.CanvasObject {
 
-	head := container.NewBorder(nil, nil, homeText("Other accounts", 13, true, c.label), homeLink(c, "Add account", func() { a.hidePanel(); a.runOp(a.doAddAccount) }))
+	var add fyne.CanvasObject = layout.NewSpacer()
+	if hasActive || len(profiles) == 0 { // while an add is pending, the account card has Save and Cancel
+		add = homeLink(c, "Add account", func() { a.runOp(a.doAddAccount) })
+	}
+	head := container.NewBorder(nil, nil, homeText("Other accounts", 13, true, c.label), add)
 
 	type row struct {
 		initial, title, sub string
@@ -471,8 +545,7 @@ func (a *app) homeAccountsCard(c homeColors, profiles []profile.Profile, activeI
 		p := p
 		on := hasActive && p.ID == activeID
 		if parallel {
-			dir, _ := filepath.Abs(a.store.ProfileDir(p.ID))
-			on = running[filepath.Clean(dir)]
+			on = running[p.ID]
 		} else if on {
 			continue
 		}
@@ -502,6 +575,61 @@ func (a *app) homeAccountsCard(c homeColors, profiles []profile.Profile, activeI
 		}
 		rows = append(rows, r)
 	}
+	if harness.Installed(harness.Antigravity, "") {
+		title := "Antigravity"
+		if agEntry.quota.Email != "" {
+			title = "Antigravity · " + agEntry.quota.Email
+		} else if agEntry.quota.Name != "" {
+			title = "Antigravity · " + agEntry.quota.Name
+		}
+		sub := "Limits appear after the next refresh"
+		subRed := false
+		if !agEntry.fetchedAt.IsZero() {
+			var wLeft, hLeft float64 = -1, -1
+			var wReset, hReset time.Time
+			for _, g := range agEntry.quota.Groups {
+				for _, b := range g.Buckets {
+					if strings.Contains(strings.ToLower(b.ID), "5h") || strings.Contains(strings.ToLower(b.Window), "5h") {
+						if hLeft < 0 {
+							hLeft = b.RemainingFraction * 100
+							hReset = b.ResetTime
+						}
+					} else if strings.Contains(strings.ToLower(b.ID), "weekly") || strings.Contains(strings.ToLower(b.Window), "weekly") {
+						if wLeft < 0 {
+							wLeft = b.RemainingFraction * 100
+							wReset = b.ResetTime
+						}
+					}
+				}
+			}
+			if wLeft >= 0 && hLeft >= 0 {
+				switch {
+				case wLeft <= 0:
+					sub, subRed = "Weekly limit reached · resets "+resetAt(wReset, now, false), true
+				case hLeft <= 0:
+					sub, subRed = "5h limit reached · resets "+resetAt(hReset, now, false), true
+				default:
+					sub = fmt.Sprintf("%.0f%% session · %.0f%% weekly left", hLeft, wLeft)
+				}
+			} else if len(agEntry.quota.Groups) > 0 {
+				sub = "Active · limits tracked"
+			}
+		} else if agEntry.err != nil {
+			if errors.Is(agEntry.err, antigravity.ErrNotRunning) {
+				sub = "Not running"
+			} else {
+				sub = "Limits unavailable"
+			}
+		}
+		rows = append(rows, row{
+			initial: "AG",
+			title:   title,
+			sub:     sub,
+			subRed:  subRed,
+			btn:     "Open",
+			tap:     func() { a.hidePanel(); a.openAntigravity() },
+		})
+	}
 
 	const maxRows = 3
 	list := container.New(layout.NewCustomPaddedVBoxLayout(0))
@@ -520,6 +648,8 @@ func (a *app) homeAccountsCard(c homeColors, profiles []profile.Profile, activeI
 		var right fyne.CanvasObject = homeBtn(c, r.btn, false, r.tap)
 		if r.inUse {
 			right = homePill("In use", c.greenText, c.greenBg)
+		} else if busy && r.btn != "Open" {
+			right = container.NewCenter(newPayButton("Working…", c.label2, c.fill2, nil, c.fill2, 11.5, true, 5, 12, 14, nil))
 		}
 		line := container.NewBorder(nil, nil,
 			avatarCircle(r.initial, c.label, c.fill, 30), right,
@@ -572,7 +702,7 @@ func (a *app) homeUsageCard(c homeColors, rep sessionlog.Report, from, now time.
 		byTool[r.Tool] += r.Cost
 	}
 	tools := []struct{ name, key string }{
-		{"Claude Code", sessionlog.Claude}, {"Codex CLI", sessionlog.Codex}, {"Cursor", sessionlog.Cursor}, {"OpenCode", sessionlog.OpenCode},
+		{"Claude Code", sessionlog.Claude}, {"Codex CLI", sessionlog.Codex}, {"Cursor", sessionlog.Cursor}, {"OpenCode", sessionlog.OpenCode}, {"Antigravity", sessionlog.Antigravity},
 	}
 	right := container.New(layout.NewCustomPaddedVBoxLayout(10), homeCaption(c, "By tool"))
 	for _, t := range tools {
@@ -602,7 +732,24 @@ func (a *app) homeUsageCard(c homeColors, rep sessionlog.Report, from, now time.
 // ---------- sessions ----------
 
 func (a *app) homeSessionsCard(c homeColors, sessions []agents.Session) fyne.CanvasObject {
-	head := container.NewBorder(nil, nil, homeText("Recent sessions", 13, true, c.label), homeLink(c, "View all", func() { a.showTab("Usage") }))
+	var topRight fyne.CanvasObject = homeLink(c, "Settings", func() { a.showTab("General") })
+	for _, s := range sessions {
+		if s.State == agents.Done {
+			topRight = homeLink(c, "Clear finished", func() {
+				for _, s := range sessions {
+					if s.State == agents.Done {
+						_ = agents.Clear(a.store.Root(), s.Tool, s.ID)
+					}
+				}
+				a.mu.Lock()
+				a.agentSessions = agents.List(a.store.Root(), time.Now())
+				a.mu.Unlock()
+				a.redrawPanel()
+			})
+			break
+		}
+	}
+	head := container.NewBorder(nil, nil, homeText("Recent sessions", 13, true, c.label), topRight)
 
 	waiting := 0
 	for _, s := range sessions {
@@ -643,7 +790,7 @@ func (a *app) homeSessionsCard(c homeColors, sessions []agents.Session) fyne.Can
 		list.Add(newPayInteractiveRow(line, color.Transparent, c.fill2, 8, 7, 4, func() { a.hidePanel(); a.openSession(s) }))
 	}
 	if len(sessions) == 0 {
-		list.Add(container.New(layout.NewCustomPaddedLayout(10, 0, 0, 0), homeText("Sessions from Claude Code, Codex, Cursor and OpenCode appear here.", 11.5, false, c.label2)))
+		list.Add(container.New(layout.NewCustomPaddedLayout(10, 0, 0, 0), homeText("Sessions from Claude Code, Codex, Cursor, OpenCode and Antigravity appear here.", 11.5, false, c.label2)))
 	}
 	return homeCard(c, 14, 16, container.NewBorder(vbox(8, head, banner), nil, nil, nil, container.New(layout.NewCustomPaddedLayout(6, 0, 0, 0), list)))
 }

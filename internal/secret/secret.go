@@ -19,6 +19,10 @@ var ErrUnsupported = errors.New("secret: reading credentials is not supported on
 // ErrNoCredential is returned when a profile snapshot has no usable token.
 var ErrNoCredential = errors.New("secret: no usable session credential found")
 
+// ErrKeychain means the OS refused or failed to give out Claude's storage key
+// (on macOS, the "Claude Safe Storage" Keychain item was denied or missing).
+var ErrKeychain = errors.New("secret: cannot read Claude's storage key")
+
 // TokenEntry is one entry of Claude Desktop's decrypted oauth:tokenCacheV2
 // map, keyed by "<account>:<org>:<api-base>:<scopes>".
 type TokenEntry struct {

@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	Claude   = "claude"
-	Codex    = "codex"
-	Cursor   = "cursor"
-	OpenCode = "opencode"
+	Claude      = "claude"
+	Codex       = "codex"
+	Cursor      = "cursor"
+	OpenCode    = "opencode"
+	Antigravity = "antigravity"
 )
 
 // Window is how far back logs are read.
@@ -84,6 +85,7 @@ type fileState struct {
 	hasRecords bool
 	model, cwd string
 	lastTotal  string
+	seenIDs    []string
 }
 
 // Scanner holds what has been read so far. Safe for concurrent use.
@@ -113,13 +115,22 @@ func (s *Scanner) Scan() error {
 			}
 			fi, err := d.Info()
 			if err != nil || fi.ModTime().Before(cutoff) {
+				if st := s.files[p]; st != nil {
+					for _, id := range st.seenIDs {
+						delete(s.seen, id)
+					}
+					delete(s.files, p)
+				}
 				return nil
 			}
 			st := s.files[p]
 			if st != nil && fi.Size() < st.offset {
-				// Rewritten in place: start over so nothing is counted twice.
-				*s = Scanner{files: map[string]*fileState{}, seen: map[string]bool{}}
+				// Rewritten in place: reset only this file (preserving external tools and other files).
+				for _, id := range st.seenIDs {
+					delete(s.seen, id)
+				}
 				st = nil
+				delete(s.files, p)
 			}
 			if st == nil {
 				st = &fileState{buckets: map[key]*Usage{}, fallback: map[key]*Usage{}}
@@ -202,6 +213,7 @@ func (s *Scanner) claudeLine(line []byte, st *fileState) {
 		return
 	}
 	s.seen[id] = true
+	st.seenIDs = append(st.seenIDs, id)
 	t, err := time.Parse(time.RFC3339Nano, d.Timestamp)
 	if err != nil {
 		return
@@ -261,6 +273,7 @@ func (s *Scanner) codexLine(line []byte, st *fileState) {
 				return
 			}
 			s.seen[id] = true
+			st.seenIDs = append(st.seenIDs, id)
 		}
 		s.addCodex(st.buckets, st, d.Timestamp, d.Payload.Usage)
 	case bytes.Contains(line, markCodex):
@@ -418,12 +431,9 @@ func nextStep(t time.Time, step time.Duration) time.Time {
 
 func daysBetween(start, t time.Time) int {
 	t = t.In(time.Local)
-	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local)
-	n := 0
-	for d := start; d.Before(day); d = d.AddDate(0, 0, 1) {
-		n++
-	}
-	return n
+	day := time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, time.Local)
+	startNoon := time.Date(start.Year(), start.Month(), start.Day(), 12, 0, 0, 0, time.Local)
+	return int(day.Sub(startNoon) / (24 * time.Hour))
 }
 
 func addRow(m map[string]*Row, name, tool string, u Usage) {

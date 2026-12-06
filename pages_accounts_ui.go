@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"image/color"
 	"math"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/lavluda/cd-switcher/internal/claude"
+	"github.com/lavluda/cd-switcher/internal/antigravity"
 	"github.com/lavluda/cd-switcher/internal/copilot"
 	"github.com/lavluda/cd-switcher/internal/harness"
 	"github.com/lavluda/cd-switcher/internal/icon"
@@ -33,22 +32,32 @@ func (a *app) accountsTabContent() fyne.CanvasObject {
 	profiles := append([]profile.Profile(nil), a.cfg.Profiles...)
 	activeID := a.cfg.ActiveProfile
 	parallel := a.cfg.IsParallel()
+	busy := a.busy
+	pending := a.pendingLogin
 	a.mu.Unlock()
 	_, best, hasBest := a.freest(profiles)
 
 	add := homeBtn(c, "Add account", true, func() {
-		if panelTab != "" {
-			a.hidePanel()
-		}
 		a.runOp(a.doAddAccount)
 	})
+	if pending {
+		add = homeBtn(c, "Save account", true, func() {
+			a.runOp(a.doSaveAccount)
+		})
+	} else if busy {
+		add = container.NewCenter(newPayButton("Working…", c.label2, c.fill2, nil, c.fill2, 11.5, true, 5, 14, 14, nil))
+	}
 	refresh := homeBtn(c, "Refresh", false, func() { go a.refreshStats(0) })
 	items := []fyne.CanvasObject{pageHeader(c, "Accounts", "Your Claude accounts, their limits and recent use", refresh, add)}
 	if len(profiles) == 0 {
 		items = append(items, homeCard(c, 18, 22, homeText("No accounts yet. Add account captures the one Claude is signed in to.", 12, false, c.label2)))
 	}
+	var running map[string]bool
+	if parallel {
+		running = a.cachedParallelRunning()
+	}
 	for i, p := range profiles {
-		items = append(items, a.accountCard(c, p, p.ColorIndex(i), p.ID == activeID, parallel, hasBest && p.ID == best.ID, i == 0, i == len(profiles)-1))
+		items = append(items, a.accountCard(c, p, p.ColorIndex(i), p.ID == activeID, parallel, busy, running[p.ID], hasBest && p.ID == best.ID, i == 0, i == len(profiles)-1))
 	}
 	items = append(items, flushNote("Each meter shows how much of the limit is left. Token counts and extra-usage spend appear on a card when Claude reports them."))
 	return pageScroll(items...)
@@ -56,19 +65,8 @@ func (a *app) accountsTabContent() fyne.CanvasObject {
 
 // accountCard is one account: who it is and what it can do, its two limits,
 // and the last day of session use.
-func (a *app) accountCard(c homeColors, p profile.Profile, colorIdx int, active, parallel, mostRoom, first, last bool) fyne.CanvasObject {
+func (a *app) accountCard(c homeColors, p profile.Profile, colorIdx int, active, parallel, busy, windowOpen, mostRoom, first, last bool) fyne.CanvasObject {
 	id := p.ID
-	windowOpen := false
-	if parallel {
-		dir, _ := filepath.Abs(a.store.ProfileDir(id))
-		if dirs, err := claude.RunningDataDirs(); err == nil {
-			for _, d := range dirs {
-				if d == filepath.Clean(dir) {
-					windowOpen = true
-				}
-			}
-		}
-	}
 
 	a.statsMu.Lock()
 	e, ok := a.statsCache[id]
@@ -103,6 +101,8 @@ func (a *app) accountCard(c homeColors, p profile.Profile, colorIdx int, active,
 	// What it can do.
 	var primary fyne.CanvasObject
 	switch {
+	case busy:
+		primary = container.NewCenter(newPayButton("Working…", c.label2, c.fill2, nil, c.fill2, 11.5, true, 5, 14, 14, nil))
 	case parallel && windowOpen:
 		primary = homeBtn(c, "Close", false, func() { a.runOp(func() error { return a.doCloseParallel(id) }) })
 	case parallel:
@@ -189,10 +189,7 @@ func (a *app) accountHistory(c homeColors, id string, e statEntry, ok bool) fyne
 	}
 	head := homeText("Session use, last day", 11.5, true, c.label2)
 
-	history, err := usage.LoadHistory(a.historyPath(id))
-	if err != nil {
-		logf("stats: load history failed for %q: %v", id, err)
-	}
+	history := a.cachedHistory(id)
 	body := []fyne.CanvasObject{head}
 	if len(history) >= 2 {
 		body = append(body, newUsageLine(history, c.blue))
@@ -202,10 +199,9 @@ func (a *app) accountHistory(c homeColors, id string, e statEntry, ok bool) fyne
 	if status != "" {
 		body = append(body, homeText(status, 11, false, c.label2))
 	}
-	if d, err := usage.LoadDaily(a.store.DailyPath(id)); err == nil {
-		if sum, days := d.Summary(time.Now(), 7); days > 0 {
-			body = append(body, flushNote(fmt.Sprintf("Last 7 days: peak %.0f%% session, %.0f%% weekly. Limit hit %d times.", sum.PeakSession, sum.PeakWeek, sum.Hits)))
-		}
+	d := a.cachedDaily(id)
+	if sum, days := d.Summary(time.Now(), 7); days > 0 {
+		body = append(body, flushNote(fmt.Sprintf("Last 7 days: peak %.0f%% session, %.0f%% weekly. Limit hit %d times.", sum.PeakSession, sum.PeakWeek, sum.Hits)))
 	}
 	return vmid(vbox(8, body...))
 }
@@ -294,7 +290,7 @@ func (r *usageLineRenderer) Objects() []fyne.CanvasObject {
 }
 func (r *usageLineRenderer) Destroy() {}
 
-// ---------- Codex and Copilot ----------
+// ---------- Codex, Copilot and Antigravity ----------
 
 func (a *app) codexTabContent() fyne.CanvasObject {
 	c := homePalette()
@@ -303,7 +299,9 @@ func (a *app) codexTabContent() fyne.CanvasObject {
 	active := a.cfg.ActiveCodex
 	a.mu.Unlock()
 
-	header := pageHeader(c, "Codex and Copilot", "Each Codex account keeps its own ChatGPT login. Running Codex sessions need a restart after a switch.",
+	refresh := homeBtn(c, "Refresh", false, func() { go a.refreshStats(0) })
+	header := pageHeader(c, "Codex, Copilot & Antigravity", "Codex and Copilot manage accounts and ChatGPT/GitHub quotas; Antigravity tracks Google AI rate limits and models.",
+		refresh,
 		homeBtn(c, "Save current login", false, func() { a.runOp(a.doCodexAddCurrent) }),
 		homeBtn(c, "Sign in…", true, a.startCodexLogin))
 	items := []fyne.CanvasObject{header}
@@ -324,13 +322,89 @@ func (a *app) codexTabContent() fyne.CanvasObject {
 
 	a.statsMu.Lock()
 	cp := a.copilot
+	ag := a.antigravity
 	a.statsMu.Unlock()
 	if !cp.fetchedAt.IsZero() {
 		items = append(items, copilotCard(c, cp.quota))
 	} else if cp.err != nil && !errors.Is(cp.err, copilot.ErrNoLogin) {
 		items = append(items, homeCard(c, 18, 22, homeText("GitHub Copilot: "+cp.err.Error(), 12, false, c.redText)))
 	}
+
+	if harness.Installed(harness.Antigravity, "") {
+		items = append(items, a.antigravityCard(c, ag))
+	}
 	return pageScroll(items...)
+}
+
+func (a *app) antigravityCard(c homeColors, entry antigravityEntry) fyne.CanvasObject {
+	now := time.Now()
+	var info []string
+	if entry.quota.Email != "" {
+		info = append(info, entry.quota.Email)
+	}
+	if entry.quota.Name != "" && entry.quota.Name != entry.quota.Email {
+		info = append(info, entry.quota.Name)
+	}
+	if len(info) == 0 {
+		info = append(info, "Local Language Server · Gemini & 3P Quotas")
+	}
+
+	who := container.New(layout.NewCustomPaddedHBoxLayout(12),
+		avatarCircle("AG", color.White, c.blue, 38),
+		vbox(2,
+			homeText("Google Antigravity", 15, true, c.label),
+			homeText(clip(strings.Join(info, " · "), 60), 12, false, c.label2),
+		),
+	)
+	head := container.NewBorder(nil, nil, nil, homeBtn(c, "Open", true, func() { a.openAntigravity() }), who)
+
+	var body fyne.CanvasObject
+	status := ""
+
+	switch {
+	case !entry.fetchedAt.IsZero() && len(entry.quota.Groups) > 0:
+		var groupObjs []fyne.CanvasObject
+		for _, g := range entry.quota.Groups {
+			var cells []fyne.CanvasObject
+			for _, b := range g.Buckets {
+				label := b.Name
+				if b.Window == "weekly" {
+					label = "Weekly limit"
+				} else if b.Window == "5h" {
+					label = "5-hour limit"
+				}
+				cells = append(cells, pageLimit(c, label, b.UsedPercent(), b.ResetTime, false, now))
+			}
+			groupObjs = append(groupObjs, vbox(6,
+				vbox(2,
+					homeText(g.Name, 13.5, true, c.label),
+					homeText(clip(g.Description, 95), 11.5, false, c.label2),
+				),
+				container.New(bentoCols{gap: 22}, cells...),
+			))
+		}
+		body = vbox(16, groupObjs...)
+		status = "Updated " + entry.fetchedAt.Local().Format("3:04 PM")
+		if entry.err != nil {
+			status = "Last reading " + entry.fetchedAt.Local().Format("3:04 PM") + " · " + entry.err.Error()
+		}
+	case entry.err != nil:
+		msg := entry.err.Error()
+		if errors.Is(entry.err, antigravity.ErrNotRunning) {
+			msg = "Antigravity is not running. Launch Antigravity to view live quotas and limits."
+		}
+		body = homeText(clip(msg, 90), 12, false, c.label2)
+	default:
+		body = homeText("Usage will appear after the next refresh.", 12, false, c.label2)
+	}
+
+	note := "Quota is consumed proportionally to token cost across shared model limits."
+	foot := container.NewBorder(nil, nil,
+		homeText(clip(status, 40), 11.5, false, c.label2),
+		homeText(note, 11, false, c.label2),
+	)
+
+	return homeCard(c, 18, 22, vbox(18, head, body, vbox(10, homeRule(c), foot)))
 }
 
 func (a *app) codexCard(c homeColors, x profile.CodexAccount, active bool) fyne.CanvasObject {

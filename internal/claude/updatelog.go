@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +20,15 @@ const logTailBytes = 512 << 10
 
 const logTimeLayout = "2006-01-02 15:04:05"
 
+var updateLogCache struct {
+	sync.Mutex
+	path    string
+	modTime time.Time
+	size    int64
+	last    time.Time
+	ok      bool
+}
+
 // LastUpdateQuit returns when Claude Desktop last logged that it was quitting
 // to install an update. The log is shared by every Claude process, so this does
 // not say which window quit — only that an update restart happened.
@@ -27,11 +37,32 @@ func LastUpdateQuit() (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == 0 {
+		return time.Time{}, false
+	}
+	updateLogCache.Lock()
+	if updateLogCache.path == path && updateLogCache.size == info.Size() && updateLogCache.modTime.Equal(info.ModTime()) {
+		last, ok := updateLogCache.last, updateLogCache.ok
+		updateLogCache.Unlock()
+		return last, ok
+	}
+	updateLogCache.Unlock()
+
 	tail, err := readTail(path, logTailBytes)
 	if err != nil {
 		return time.Time{}, false
 	}
-	return parseLastUpdateQuit(tail, time.Local)
+	last, ok := parseLastUpdateQuit(tail, time.Local)
+
+	updateLogCache.Lock()
+	updateLogCache.path = path
+	updateLogCache.size = info.Size()
+	updateLogCache.modTime = info.ModTime()
+	updateLogCache.last = last
+	updateLogCache.ok = ok
+	updateLogCache.Unlock()
+	return last, ok
 }
 
 // parseLastUpdateQuit finds the newest update-quit line in log text whose lines
