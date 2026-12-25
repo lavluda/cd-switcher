@@ -4,6 +4,7 @@
 
 **Switch between Claude Desktop accounts from the menu bar or system tray.**
 
+[![CI](https://github.com/lavluda/cd-switcher/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lavluda/cd-switcher/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lavluda/cd-switcher?sort=semver)](https://github.com/lavluda/cd-switcher/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/lavluda/cd-switcher/total)](https://github.com/lavluda/cd-switcher/releases)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational)](#install)
