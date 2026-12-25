@@ -43,7 +43,11 @@ func TestUpdateJSONKeepsOrderAndOtherKeys(t *testing.T) {
 	if fi, _ := os.Stat(real); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o640 {
 		t.Fatalf("mode = %v", fi.Mode().Perm())
 	}
-	orig, err := os.ReadFile(filepath.Join(BackupDir, strings.ReplaceAll(strings.TrimPrefix(real, "/"), "/", "_")+".orig"))
+	backups, _ := filepath.Glob(filepath.Join(BackupDir, "*_real.json.orig"))
+	if len(backups) != 1 {
+		t.Fatalf("first-write backups = %v, want one", backups)
+	}
+	orig, err := os.ReadFile(backups[0])
 	if err != nil || !strings.Contains(string(orig), `"B":"2"`) {
 		t.Fatalf("first-write backup missing: %v", err)
 	}
