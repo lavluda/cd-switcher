@@ -1,9 +1,32 @@
+<div align="center">
+
 # CD-Switcher
+
+**Switch between Claude Desktop accounts from the menu bar or system tray.**
+
+[![Release](https://img.shields.io/github/v/release/lavluda/cd-switcher?sort=semver)](https://github.com/lavluda/cd-switcher/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/lavluda/cd-switcher/total)](https://github.com/lavluda/cd-switcher/releases)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational)](#install)
+[![Go version](https://img.shields.io/github/go-mod/go-version/lavluda/cd-switcher)](https://github.com/lavluda/cd-switcher/blob/main/go.mod)
+[![License](https://img.shields.io/github/license/lavluda/cd-switcher)](https://github.com/lavluda/cd-switcher/blob/main/LICENSE)
+[![Open issues](https://img.shields.io/github/issues/lavluda/cd-switcher)](https://github.com/lavluda/cd-switcher/issues)
+
+[Install](#install) · [How it works](#how-it-works) · [Modes](#modes) · [Tabs](#tabs) · [Other AI tools](#other-ai-tools) · [Usage](#usage) · [Build](#build) · [Safety notes](#safety-notes) · [Contributing](#contributing)
+
+</div>
 
 A tiny menu-bar / system-tray app that switches the logged-in account of **Claude
 Desktop** and relaunches it signed into the account you pick. Built for people who
 juggle two (or more) Claude accounts and prefer the desktop app, which has no
 native multi-account support.
+
+## Highlights
+
+- **Switch accounts in one click.** Your current account is saved first, and a failed switch rolls back.
+- **Or keep them side by side,** with one Claude window for each account.
+- **See your limits.** Session and weekly usage for every account, with alerts and optional auto-switch.
+- **Look after your other AI tools.** Usage, logins, providers, MCP servers, skills and instructions
+  for Claude Code, Codex and more, in one panel.
 
 ## Install
 
@@ -298,35 +321,7 @@ requests go to the relevant account provider when those features are enabled.
 Update checks fetch public release metadata from GitHub. See
 [Safety notes](#safety-notes) for how local account data is handled.
 
-### macOS release
-
-The macOS build runs on the maintainer's Mac, not in GitHub Actions, so the
-Developer ID key never leaves that machine. Pushing a `vX.Y.Z` tag builds
-Linux and Windows in CI; then run:
-
-```sh
-scripts/release-macos.sh vX.Y.Z              # add --no-upload to only build dist/
-```
-
-It builds the tagged commit in a temporary worktree, signs and notarizes a
-universal `.dmg`, uploads it to the release and updates the
-`lavluda/homebrew-tap` cask. Credentials are read from `~/.dbhome/apple.env`
-(override with `CDS_APPLE_ENV_FILE`): `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-`APPLE_PASSWORD` (app-specific password) and `APPLE_TEAM_ID`.
-
-### Windows release setup
-
-1. Apply to [SignPath Foundation](https://signpath.org/). After approval, link
-   the GitHub.com trusted build system to the SignPath project and set
-   [`signpath-windows.xml`](.github/signpath-windows.xml) as its default artifact
-   configuration. Use a production policy that requires manual approval.
-2. In GitHub Actions settings, add the submitter token as the
-   `SIGNPATH_API_TOKEN` secret. Set `SIGNPATH_ORGANIZATION_ID`,
-   `SIGNPATH_PROJECT_SLUG`, and `SIGNPATH_SIGNING_POLICY_SLUG` as repository
-   variables.
-3. Run a release and approve the request in SignPath within two hours. GitHub
-   publishes the Windows executable after verifying its timestamped signature.
-   Link to this policy from the release notes.
+Maintainers: see [RELEASING.md](RELEASING.md) for the macOS and Windows release steps.
 
 ## Safety notes
 
@@ -360,4 +355,13 @@ universal `.dmg`, uploads it to the release and updates the
 - Update notifications work from v0.2.0 on: earlier binaries were built
   without a stamped version, so they never report themselves as behind.
 - macOS releases are signed with a Developer ID and notarized (see
-  [macOS release](#macos-release)).
+  [RELEASING.md](RELEASING.md#macos-release)).
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a large change, please
+[open an issue](https://github.com/lavluda/cd-switcher/issues) first. Run `make test` before you send a pull request.
+
+## License
+
+[Apache-2.0](LICENSE)
