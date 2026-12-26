@@ -21,6 +21,11 @@ Desktop** and relaunches it signed into the account you pick. Built for people w
 juggle two (or more) Claude accounts and prefer the desktop app, which has no
 native multi-account support.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.png">
+  <img src="docs/screenshots/home-light.png" alt="Home tab: the active account's session and weekly limits, other accounts with Switch buttons, usage by tool, and recent sessions">
+</picture>
+
 ## Highlights
 
 - **Switch accounts in one click.** Your current account is saved first, and a failed switch rolls back.
@@ -146,6 +151,8 @@ silence it.
 the last day of session usage on a 0-100% axis, and the switch, reorder,
 rename, and remove actions.
 
+![Accounts tab: a card for each account with session and weekly limits and a chart of the last day](docs/screenshots/accounts.png)
+
 ## Other AI tools
 
 CD-Switcher also looks after the command-line tools you use next to Claude
@@ -160,6 +167,8 @@ log, so the page also shows the included-usage percent from the Cursor
 account signed in on this Mac. That request goes only to Cursor. When the
 account returns a per-request history, those requests join the same chart and
 model table.
+
+![Usage tab: estimated cost, requests, tokens and cache hits over 30 days, with a daily cost chart](docs/screenshots/usage.png)
 
 **Claude Code login.** "Switch Claude Code login too" (Switching) gives
 each account its own CLI login: the Keychain item on macOS,
