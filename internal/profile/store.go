@@ -72,7 +72,13 @@ type Config struct {
 	ActiveProfile string    `json:"activeProfile"`
 	Profiles      []Profile `json:"profiles"`
 	Mode          string    `json:"mode,omitempty"`
-	LaunchAtLogin bool      `json:"launchAtLogin,omitempty"`
+	// Swapping marks that the live Claude data is being replaced. Finding it
+	// set on a later operation means that one was cut off (a crash, power loss).
+	Swapping bool `json:"swapping,omitempty"`
+	// SetAside lists the folders that undoing such a swap has moved live data
+	// to, until the undo is complete and the user is told.
+	SetAside      []string `json:"setAside,omitempty"`
+	LaunchAtLogin bool     `json:"launchAtLogin,omitempty"`
 	// LaunchAtLoginAsked marks that the user has already been asked (or has
 	// used the Settings checkbox) about opening at login, so the one-time
 	// first-run prompt does not nag on every later launch.
@@ -293,7 +299,7 @@ func (s *Store) Save(cfg *Config) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.configPath())
+	return Rename(tmp, s.configPath())
 }
 
 // Find returns the profile with the given id, or false.

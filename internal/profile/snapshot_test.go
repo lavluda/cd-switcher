@@ -158,7 +158,7 @@ func TestBackupAndRollbackRoundTrips(t *testing.T) {
 
 func TestClearLeavesCache(t *testing.T) {
 	live := makeLive(t)
-	if err := Clear(live); err != nil {
+	if err := clearNonCache(live); err != nil {
 		t.Fatal(err)
 	}
 	if exists(filepath.Join(live, "Cookies")) {

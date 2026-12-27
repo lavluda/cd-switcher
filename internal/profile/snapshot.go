@@ -1,11 +1,15 @@
 package profile
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
+
+// Rename is a variable so tests can cut a switch off at any of its steps.
+var Rename = os.Rename
 
 // denylist names top-level entries in Claude Desktop's data dir that are pure
 // caches / telemetry. They are never copied into or out of a snapshot — Claude
@@ -51,7 +55,7 @@ func Capture(liveDir, snapshotDir string) error {
 	if err := os.RemoveAll(snapshotDir); err != nil {
 		return fmt.Errorf("clear snapshot: %w", err)
 	}
-	return os.Rename(tmp, snapshotDir)
+	return Rename(tmp, snapshotDir)
 }
 
 // Restore copies a profile snapshot over the live Claude data dir. Live cache
@@ -70,24 +74,39 @@ func Restore(snapshotDir, liveDir string) error {
 	return copyTree(snapshotDir, liveDir)
 }
 
+// PartialBackup is where a backup is while it is being made or put back. One
+// under its final name is therefore always whole, also after a crash.
+func PartialBackup(backupDir string) string { return backupDir + ".part" }
+
 // BackupLive moves the live dir's non-cache entries into backupDir so a failed
 // Restore can be undone. backupDir must not already exist.
 func BackupLive(liveDir, backupDir string) error {
-	if err := os.RemoveAll(backupDir); err != nil {
+	part := PartialBackup(backupDir)
+	for _, dir := range []string{backupDir, part} {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(part, 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+	if err := MoveLive(liveDir, part, func(string) bool { return true }); err != nil {
 		return err
 	}
+	return Rename(part, backupDir)
+}
+
+// MoveLive moves the live dir's non-cache entries that pick accepts into dst.
+func MoveLive(liveDir, dst string, pick func(name string) bool) error {
 	entries, err := os.ReadDir(liveDir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if skipEntry(e.Name()) {
+		if skipEntry(e.Name()) || !pick(e.Name()) {
 			continue
 		}
-		if err := os.Rename(filepath.Join(liveDir, e.Name()), filepath.Join(backupDir, e.Name())); err != nil {
+		if err := Rename(filepath.Join(liveDir, e.Name()), filepath.Join(dst, e.Name())); err != nil {
 			return err
 		}
 	}
@@ -101,22 +120,33 @@ func RollbackLive(backupDir, liveDir string) error {
 	if err := clearNonCache(liveDir); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(backupDir)
+	if err := Rename(backupDir, PartialBackup(backupDir)); err != nil {
+		return err
+	}
+	return ReturnPartial(backupDir, liveDir)
+}
+
+// ReturnPartial moves whatever BackupLive had moved so far back into the live
+// dir and leaves entries it had not reached alone, for a backup cut short.
+func ReturnPartial(backupDir, liveDir string) error {
+	part := PartialBackup(backupDir)
+	entries, err := os.ReadDir(part)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if err := os.Rename(filepath.Join(backupDir, e.Name()), filepath.Join(liveDir, e.Name())); err != nil {
+		dst := filepath.Join(liveDir, e.Name())
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		if err := Rename(filepath.Join(part, e.Name()), dst); err != nil {
 			return err
 		}
 	}
-	return os.RemoveAll(backupDir)
-}
-
-// Clear removes every non-cache entry from the live dir, leaving Claude in a
-// logged-out state (it recreates what it needs on next launch).
-func Clear(liveDir string) error {
-	return clearNonCache(liveDir)
+	return os.RemoveAll(part)
 }
 
 // clearNonCache removes every top-level entry in dir except denylisted caches.

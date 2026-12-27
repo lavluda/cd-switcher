@@ -27,8 +27,7 @@ func dataDir() (string, error) {
 //     away. Treating it as Desktop made Quit() wait forever for a CLI session.
 //   - Unrelated apps like the third-party "Claude Usage.app" menu-bar tool:
 //     name "Claude Usage" has the "claude" prefix but is not our app. Counting
-//     it made Quit() block until timeout — forceQuit's `pkill -f Claude.app`
-//     can't match "Claude Usage.app", so it never dies — failing every switch.
+//     it made Quit() block until timeout, failing every switch.
 //
 // The reliable signal is the executable path: real Desktop processes (main
 // "Claude" and the "Claude Helper*" family) all live inside the "Claude.app"
@@ -54,9 +53,10 @@ func requestQuit() error {
 	return exec.Command("osascript", "-e", `tell application "Claude" to quit`).Run()
 }
 
-// forceQuit kills any lingering Claude processes by name.
+// forceQuit terminates any lingering Claude Desktop processes. A pkill -f on
+// the bundle name would also hit every program with it in its arguments.
 func forceQuit() error {
-	return exec.Command("pkill", "-f", "Claude.app").Run()
+	return signalMatching(func([]string) bool { return true }, false)
 }
 
 // launch opens the app bundle by name.

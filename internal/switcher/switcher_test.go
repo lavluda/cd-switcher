@@ -134,7 +134,7 @@ func TestFullSwitchCycle(t *testing.T) {
 	}
 
 	// No leftover backup dir after successful switches.
-	if _, err := os.Stat(live + ".cdswitch-bak"); !os.IsNotExist(err) {
+	if _, err := os.Stat(sw.backupDir()); !os.IsNotExist(err) {
 		t.Fatal("rollback backup dir should be cleaned up")
 	}
 }

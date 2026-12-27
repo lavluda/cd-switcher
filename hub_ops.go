@@ -7,6 +7,7 @@ package main
 // held; dialogs inside them go through a.unlocked.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,12 +99,22 @@ func sameCodex(id codex.Identity, acct profile.CodexAccount) bool {
 	return id.AccountID != "" && id.AccountID == acct.AccountID && strings.EqualFold(id.Email, acct.Email)
 }
 
+func sameContent(p, q string) bool {
+	x, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	y, err := os.ReadFile(q)
+	return err == nil && bytes.Equal(x, y)
+}
+
 // codexImport saves the login at src under the account it belongs to,
 // adding the account when it is new, and returns the account's ID. ChatGPT
 // team members share an account ID, so the email is part of the match.
 func (a *app) codexImport(src string, ident codex.Identity) (string, error) {
 	for i, x := range a.cfg.CodexAccounts {
-		if sameCodex(ident, x) {
+		// An API-key login names no account, so compare the login itself.
+		if sameCodex(ident, x) || ident == (codex.Identity{}) && sameContent(src, a.codexSavedPath(x.ID)) {
 			if err := codex.Copy(src, a.codexSavedPath(x.ID)); err != nil {
 				return "", err
 			}
@@ -455,6 +466,7 @@ func (a *app) doProviderSave(p provider.Provider, key string) error {
 	if p.Harness == harness.Codex && p.BaseURL == "" {
 		return errors.New("a Codex provider needs a base URL")
 	}
+	old, _ := a.cfg.FindProvider(p.ID)
 	if p.ID == "" {
 		p.ID = profile.NewHubID(p.Harness+"-"+p.Name, func(s string) bool { _, ok := a.cfg.FindProvider(s); return ok })
 		a.cfg.Providers = append(a.cfg.Providers, p)
@@ -474,13 +486,28 @@ func (a *app) doProviderSave(p provider.Provider, key string) error {
 		return err
 	}
 	if a.cfg.ActiveProvider[p.Harness] == p.ID {
-		return a.doProviderUse(p.Harness, p.ID)
+		return a.applyProvider(p.Harness, p.ID, old.Model == "")
 	}
 	return nil
 }
 
 // doProviderUse points a tool at a provider, or at the official setup for "".
 func (a *app) doProviderUse(tool, id string) error {
+	return a.applyProvider(tool, id, a.cfg.ActiveProvider[tool] == id)
+}
+
+// applyProvider does the work of doProviderUse. keepModel is for a provider
+// that is in use already; see provider.ApplyCodex.
+func (a *app) applyProvider(tool, id string, keepModel bool) error {
+	saved := a.cfg.ProviderSaved
+	if a.cfg.ActiveProvider[tool] == "" {
+		if id == "" {
+			return nil // already official: the settings there are the user's own
+		}
+	} else if tool == harness.Claude && saved.ClaudeEnv == nil {
+		// Older versions did not store that the official setup was empty.
+		a.cfg.ProviderSaved.ClaudeEnv = map[string]string{}
+	}
 	var p *provider.Provider
 	key := ""
 	if id != "" {
@@ -495,11 +522,12 @@ func (a *app) doProviderUse(tool, id string) error {
 	case harness.Claude:
 		err = provider.ApplyClaude(p, key, &a.cfg.ProviderSaved)
 	case harness.Codex:
-		err = provider.ApplyCodex(p, key, &a.cfg.ProviderSaved)
+		err = provider.ApplyCodex(p, key, keepModel, &a.cfg.ProviderSaved)
 	default:
 		return fmt.Errorf("unknown tool %q", tool)
 	}
 	if err != nil {
+		a.cfg.ProviderSaved = saved
 		return err
 	}
 	if a.cfg.ActiveProvider == nil {
@@ -639,6 +667,9 @@ func (a *app) doMCPSave(s mcp.Server, oldName string) error {
 	if err := s.Valid(); err != nil {
 		return err
 	}
+	if _, clash := a.findMCP(s.Name); clash && s.Name != oldName {
+		return fmt.Errorf("an MCP server named %q already exists", s.Name)
+	}
 	removed := map[string]bool{}
 	if i, ok := a.findMCP(oldName); ok && oldName != "" {
 		if s.Enabled == nil {
@@ -648,9 +679,6 @@ func (a *app) doMCPSave(s mcp.Server, oldName string) error {
 		if oldName != s.Name {
 			removed[oldName] = true
 		}
-	}
-	if _, clash := a.findMCP(s.Name); clash {
-		return fmt.Errorf("an MCP server named %q already exists", s.Name)
 	}
 	if s.Enabled == nil {
 		s.Enabled = map[string]bool{}

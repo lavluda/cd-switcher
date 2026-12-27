@@ -65,3 +65,22 @@ func TestScanCountsOncePricesAndAppends(t *testing.T) {
 		t.Fatalf("after append, codex requests = %d, want 2", r.Total.Requests)
 	}
 }
+
+func TestDaysBetweenAcrossDaylightSaving(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip(err)
+	}
+	old := time.Local
+	time.Local = ny
+	t.Cleanup(func() { time.Local = old })
+	// Clocks went forward on 8 March 2026 and back on 1 November 2026.
+	for _, start := range []time.Time{time.Date(2026, 3, 5, 0, 0, 0, 0, ny), time.Date(2026, 10, 29, 0, 0, 0, 0, ny)} {
+		for want := range 7 {
+			at := start.AddDate(0, 0, want).Add(9 * time.Hour)
+			if got := daysBetween(start, at); got != want {
+				t.Errorf("daysBetween(%s, %s) = %d, want %d", start.Format("Jan 2"), at.Format("Jan 2"), got, want)
+			}
+		}
+	}
+}

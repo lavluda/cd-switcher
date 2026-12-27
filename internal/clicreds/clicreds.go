@@ -132,7 +132,11 @@ func Recover(stateDir string) error {
 	if err != nil {
 		return err
 	}
-	_, err = Restore(stateDir, strings.TrimSpace(string(b)))
+	id := strings.TrimSpace(string(b))
+	if id == "" { // cut off while writing the journal, before anything moved
+		return os.Remove(filepath.Join(stateDir, journalName))
+	}
+	_, err = Restore(stateDir, id)
 	return err
 }
 

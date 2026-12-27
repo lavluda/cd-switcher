@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/shirou/gopsutil/v3/process"
 )
 
 // dataDir resolves %APPDATA%\Claude.
@@ -25,26 +28,49 @@ func dataDir() (string, error) {
 // isClaudeDesktopProcess reports whether a process belongs to Claude Desktop
 // rather than the bundled "claude" CLI (Claude Code), which shares the same
 // executable name. Without excluding the CLI, a running Claude Code session
-// would make Quit() wait forever and abort every switch. Claude Code lives
-// under a "claude-code" directory, so its executable path identifies it.
+// would make Quit() wait forever and abort every switch. Its path identifies
+// it: a "claude-code" directory (npm, or bundled with Desktop), ~\.local (the
+// native installer) or an Anthropic.ClaudeCode package (WinGet). Desktop's
+// helpers are claude.exe too; any other name is another vendor's program.
 func isClaudeDesktopProcess(name, exe string) bool {
-	if !strings.HasPrefix(strings.ToLower(name), "claude") {
+	if !strings.EqualFold(name, "claude.exe") {
 		return false
 	}
-	if strings.Contains(strings.ToLower(exe), "claude-code") {
-		return false
-	}
-	return true
+	lower := strings.ToLower(exe)
+	return !strings.Contains(lower, "claude-code") &&
+		!strings.Contains(lower, "claudecode") &&
+		!strings.Contains(lower, `\.local\`)
 }
 
 // requestQuit asks Claude to close gracefully.
 func requestQuit() error {
-	return exec.Command("taskkill", "/IM", "claude.exe").Run()
+	return taskkill()
 }
 
 // forceQuit force-terminates Claude and its children.
 func forceQuit() error {
-	return exec.Command("taskkill", "/IM", "claude.exe", "/T", "/F").Run()
+	return taskkill("/T", "/F")
+}
+
+// taskkill runs taskkill on each Claude Desktop process. By image name it
+// would also hit Claude Code. Its errors are ignored: helper processes have
+// no window to close, and Quit watches for the exit itself.
+func taskkill(flags ...string) error {
+	procs, err := process.Processes()
+	if err != nil {
+		return err
+	}
+	for _, p := range procs {
+		name, err := p.Name()
+		if err != nil {
+			continue
+		}
+		exe, _ := p.Exe()
+		if isClaudeDesktopProcess(name, exe) {
+			_ = exec.Command("taskkill", append([]string{"/PID", strconv.Itoa(int(p.Pid))}, flags...)...).Run()
+		}
+	}
+	return nil
 }
 
 // launch starts Claude Desktop. The installer drops a versioned exe under

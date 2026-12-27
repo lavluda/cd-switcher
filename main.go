@@ -33,6 +33,7 @@ import (
 	"github.com/lavluda/cd-switcher/internal/clicreds"
 	"github.com/lavluda/cd-switcher/internal/deeplink"
 	"github.com/lavluda/cd-switcher/internal/dockicon"
+	"github.com/lavluda/cd-switcher/internal/fslock"
 	"github.com/lavluda/cd-switcher/internal/hotkey"
 	"github.com/lavluda/cd-switcher/internal/icon"
 	"github.com/lavluda/cd-switcher/internal/login"
@@ -63,6 +64,13 @@ type app struct {
 	// means at most one operation can be queued behind the running one; further
 	// clicks while busy are coalesced (dropped) rather than stacked.
 	ops chan func() error
+
+	// instance is the lock that keeps a second CD-Switcher from starting.
+	instance *fslock.FileLock
+
+	// refreshes counts token refreshes under way on saved accounts. Added to
+	// with mu held; an operation waits for them before it touches files.
+	refreshes sync.WaitGroup
 
 	pendingLogin bool
 	// loginFrom is the account that was active before Add account, so Cancel
@@ -237,6 +245,10 @@ func (a *app) setup() {
 	}
 	a.store = store
 	initLog(store.Root())
+	if err := a.lockInstance(); err != nil {
+		fatalDialog(err.Error())
+	}
+	cfgfile.OwnDir = store.Root()
 	cfgfile.BackupDir = filepath.Join(store.Root(), "backups", "first-write")
 	clicreds.StoreDir = store.Root()
 
@@ -255,10 +267,12 @@ func (a *app) setup() {
 		fatalDialog("Could not read config: " + err.Error())
 	}
 
-	a.sw, err = switcher.New(store)
-	if err != nil {
+	if err := a.openSwitcher(); err != nil {
 		// Claude not installed yet: keep running but warn.
 		notifyErr("Claude Desktop not found", err)
+	} else {
+		running, err := claude.IsRunning()
+		a.recoverAtStart(running || err != nil)
 	}
 	// No active profile with profiles saved means the app quit between "Add
 	// account" and "Save this account": offer the save again instead of an
@@ -322,6 +336,68 @@ func (a *app) setup() {
 			a.handleLink(link)
 		}
 	}()
+}
+
+// warnDialog shows a warning without holding up the caller.
+var warnDialog = func(msg string) {
+	go func() { _ = zenity.Warning(msg, zenity.Title("CD-Switcher")) }()
+}
+
+func (a *app) openSwitcher() error {
+	sw, err := switcher.New(a.store)
+	if err != nil {
+		return err
+	}
+	sw.Recovered = func(dirs []string) {
+		where := strings.Join(dirs, "\n")
+		logf("undid an interrupted switch; live data moved to %s", where)
+		warnDialog("An account switch was interrupted earlier, so Claude's data folder could hold a mix of two accounts. " +
+			"CD-Switcher undid that switch.\n\nWhat was in the way, including anything you did in Claude since, was moved to:\n" + where +
+			"\n\nDelete it once you are sure nothing in it is missing.")
+	}
+	a.sw = sw
+	if kept, err := sw.KeepOldBackup(); err != nil {
+		logf("keep old backup: %v", err)
+	} else if kept != "" {
+		logf("old backup kept as %s", kept)
+		warnDialog("An older version of CD-Switcher left a backup of Claude's data behind. " +
+			"Nothing was changed in Claude. The backup is now here:\n" + kept +
+			"\n\nIt can hold a login. Delete it if no account is missing anything.")
+	}
+	return nil
+}
+
+// recoverAtStart undoes a switch that a crash cut off. While Claude runs, that
+// has to wait for the next operation that quits it.
+func (a *app) recoverAtStart(running bool) {
+	if !a.cfg.Swapping {
+		return
+	}
+	if running {
+		warnDialog("The last account switch was interrupted, so Claude may be showing the wrong account. " +
+			"CD-Switcher will undo that switch before it next changes accounts, and move anything in the way to a folder beside Claude's data folder.\n\n" +
+			"To undo it now, quit Claude and all its windows, then quit CD-Switcher and open it again.")
+		return
+	}
+	if err := a.sw.Recover(a.cfg); err != nil {
+		logf("%v", err)
+		warnDialog("The last account switch was interrupted and is not undone yet. CD-Switcher will try again before it next changes accounts.\n\n" + err.Error())
+	}
+}
+
+// lockInstance refuses to run beside another CD-Switcher. Each keeps its own
+// idea of the active account, so two of them would save one account's login
+// under another's name.
+func (a *app) lockInstance() error {
+	l, err := fslock.LockFile(filepath.Join(a.store.Root(), "app.lock"), 0)
+	if errors.Is(err, fslock.ErrBusy) {
+		return errors.New("CD-Switcher is already running. Look for its icon in the menu bar or system tray.")
+	}
+	if err != nil {
+		logf("instance lock: %v", err) // a filesystem without locks
+	}
+	a.instance = l
+	return nil
 }
 
 // linkArg is a cdswitcher:// link passed on the command line, if any.
@@ -712,7 +788,7 @@ func (a *app) refreshOneStat(id string) {
 	}
 
 	expiring := !cred.ExpiresAt.IsZero() && time.Until(cred.ExpiresAt) < 2*time.Minute
-	if expiring && cred.RefreshToken != "" && !inUse && secret.CanStoreRefreshed() {
+	if expiring && cred.RefreshToken != "" && !inUse && secret.CanStoreRefreshed() && a.claimRefresh(id) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		refreshed, rerr := a.usageClient.Refresh(ctx, cred.RefreshToken, usage.ScopeFromCacheKey(cred.CacheKey))
 		cancel()
@@ -728,6 +804,7 @@ func (a *app) refreshOneStat(id string) {
 				}
 			}
 		}
+		a.refreshes.Done()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -813,6 +890,23 @@ func (a *app) credentialDir(id string) (dir string, inUse bool) {
 		return sw.LiveDir(), true
 	}
 	return dir, false
+}
+
+// claimRefresh reports whether id's saved token may be refreshed now, and if
+// so holds back operations until a.refreshes.Done. A switch in between would
+// copy out the old refresh token, which the server has just retired.
+func (a *app) claimRefresh(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg.IsParallel() {
+		if running, err := claude.DataDirRunning(a.store.ProfileDir(id)); err != nil || running {
+			return false
+		}
+	} else if id == a.cfg.ActiveProfile {
+		return false
+	}
+	a.refreshes.Add(1)
+	return true
 }
 
 // maybeAutoSwitch switches away from the active profile once its session
@@ -1138,6 +1232,7 @@ func (a *app) safeRun(fn func() error) (err error) {
 	}()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.refreshes.Wait()
 	return fn()
 }
 
@@ -1672,19 +1767,22 @@ func (a *app) doCancelAdd() error {
 		id = a.loginFrom
 	}
 	a.loginFrom = ""
+	if a.cfg.IsParallel() {
+		// doSwitch only opens a window here, so end the pending login first.
+		a.pendingLogin, a.cfg.ActiveProfile = false, id
+		if err := a.store.Save(a.cfg); err != nil {
+			return err
+		}
+	}
 	return a.doSwitch(id) // clears pendingLogin
 }
 
 // doRetryClaude looks for Claude Desktop again after it was missing at start,
 // and offers the first capture once it is there.
 func (a *app) doRetryClaude() error {
-	sw, err := switcher.New(a.store)
-	if err != nil {
+	if err := a.openSwitcher(); err != nil {
 		return fmt.Errorf("Claude Desktop is still not installed or has not been opened yet: %w", err)
 	}
-	a.mu.Lock() // the panel reads a.sw under the lock
-	a.sw = sw
-	a.mu.Unlock()
 	go a.firstRunIfNeeded()
 	return nil
 }

@@ -21,3 +21,17 @@ func TestIsClaudeDesktopProcessLookalike(t *testing.T) {
 		}
 	}
 }
+
+func TestIsClaudeDesktopProcessDarwin(t *testing.T) {
+	for _, tc := range []struct{ name, exe string }{
+		{"Claude", "/Applications/Claude.app/Contents/MacOS/Claude"},
+		{"Claude Helper (Renderer)", "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)"},
+		// With no readable exe path the name decides.
+		{"Claude", ""},
+		{"Claude Helper (Renderer)", ""},
+	} {
+		if !isClaudeDesktopProcess(tc.name, tc.exe) {
+			t.Errorf("isClaudeDesktopProcess(%q, %q) = false, want true", tc.name, tc.exe)
+		}
+	}
+}

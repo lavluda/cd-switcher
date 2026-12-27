@@ -5,8 +5,12 @@
 package switcher
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/lavluda/cd-switcher/internal/claude"
@@ -44,6 +48,10 @@ type Switcher struct {
 	store   *profile.Store
 	liveDir string
 	app     AppController
+
+	// Recovered, when set, is called after an interrupted switch is undone,
+	// with the folders that live data was moved to.
+	Recovered func(dirs []string)
 }
 
 // New builds a Switcher, resolving the live Claude data directory. It returns
@@ -66,15 +74,119 @@ func (s *Switcher) LiveDir() string { return s.liveDir }
 
 // backupDir is a sibling of the live dir used for rollback during Restore.
 func (s *Switcher) backupDir() string {
-	return s.liveDir + ".cdswitch-bak"
+	return s.liveDir + ".cdswitch-backup"
 }
 
-// ensureQuit makes sure Claude is fully exited before any file mutation.
-func (s *Switcher) ensureQuit() error {
+// ensureQuit makes sure Claude is fully exited before any file mutation, and
+// that an earlier mutation was not left half done.
+func (s *Switcher) ensureQuit(cfg *profile.Config) error {
 	if err := s.app.Quit(quitTimeout); err != nil {
 		return fmt.Errorf("could not quit Claude Desktop: %w", err)
 	}
+	return s.Recover(cfg)
+}
+
+// beginSwap records on disk that the live dir is about to be replaced. The
+// save that ends the swap also names the account the live dir then holds, so
+// at every moment the config says whose data is there, or that it is unknown.
+func (s *Switcher) beginSwap(cfg *profile.Config) error {
+	// A backup left from an earlier swap must not be mistaken for this one's.
+	for _, dir := range []string{s.backupDir(), profile.PartialBackup(s.backupDir())} {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("clear old backup: %w", err)
+		}
+	}
+	cfg.Swapping = true
+	if err := s.store.Save(cfg); err != nil {
+		cfg.Swapping = false
+		return fmt.Errorf("save config: %w", err)
+	}
 	return nil
+}
+
+// Recover undoes a swap that was cut off by a crash, from the backup every swap
+// makes first. Without it the next switch would save the half-swapped live dir
+// as the active account's login. Claude may have been used since, so what is in
+// the way is moved aside, never deleted. It can be cut off and run again at any
+// step. Claude must already be quit.
+func (s *Switcher) Recover(cfg *profile.Config) error {
+	if !cfg.Swapping {
+		return nil
+	}
+	if err := s.undoSwap(cfg); err != nil {
+		err = fmt.Errorf("undo an interrupted switch: %w", err)
+		if len(cfg.SetAside) > 0 {
+			err = fmt.Errorf("%w (so far, Claude's data was moved to %s)", err, strings.Join(cfg.SetAside, ", "))
+		}
+		return err
+	}
+	dirs := cfg.SetAside
+	cfg.Swapping, cfg.SetAside = false, nil
+	if err := s.store.Save(cfg); err != nil {
+		cfg.Swapping, cfg.SetAside = true, dirs
+		return fmt.Errorf("save config: %w", err)
+	}
+	if len(dirs) > 0 && s.Recovered != nil {
+		s.Recovered(dirs)
+	}
+	return nil
+}
+
+func (s *Switcher) undoSwap(cfg *profile.Config) error {
+	bak := s.backupDir()
+	_, err := os.Stat(bak)
+	whole := err == nil
+	// With a whole backup, all that is in the live dir is from after it. A
+	// partial one is still being made or already being put back: the rest of
+	// the login is in the live dir, and only what was written over the missing
+	// part has to go.
+	inTheWay := func(name string) bool {
+		if whole {
+			return true
+		}
+		_, err := os.Lstat(filepath.Join(profile.PartialBackup(bak), name))
+		return err == nil
+	}
+
+	aside, err := os.MkdirTemp(filepath.Dir(s.liveDir), filepath.Base(s.liveDir)+".recovered-"+time.Now().Format("20060102-150405")+"-*")
+	if err != nil {
+		return err
+	}
+	// Recorded before anything moves, so that a crash cannot hide the folder.
+	before := slices.DeleteFunc(slices.Clone(cfg.SetAside), func(dir string) bool {
+		err := os.Remove(dir) // only works on one that a crash left empty
+		return err == nil || errors.Is(err, os.ErrNotExist)
+	})
+	cfg.SetAside = append(slices.Clone(before), aside)
+	if err := s.store.Save(cfg); err != nil {
+		cfg.SetAside = before
+		_ = os.Remove(aside)
+		return err
+	}
+	err = profile.MoveLive(s.liveDir, aside, inTheWay)
+	if os.Remove(aside) == nil { // it is still empty
+		cfg.SetAside = before
+	}
+	if err != nil {
+		return err
+	}
+	if whole {
+		return profile.RollbackLive(bak, s.liveDir)
+	}
+	return profile.ReturnPartial(bak, s.liveDir)
+}
+
+// KeepOldBackup renames a backup folder that a release without Config.Swapping
+// left behind, so that nothing overwrites it, and returns the new name, or ""
+// when there is none. Those releases also left it when all was well, so it says
+// nothing about the live dir; but it may hold the only copy of a login.
+func (s *Switcher) KeepOldBackup() (string, error) {
+	old := s.liveDir + ".cdswitch-bak"
+	if entries, _ := os.ReadDir(old); len(entries) == 0 {
+		return "", nil
+	}
+	kept := s.liveDir + ".old-backup-" + time.Now().Format("20060102-150405")
+	return kept, os.Rename(old, kept)
 }
 
 // CaptureActive snapshots the current live dir back into the active profile.
@@ -91,7 +203,7 @@ func (s *Switcher) CaptureActive(cfg *profile.Config) error {
 // records it as active. Quits Claude first. Used by first-run capture and the
 // "Save this account" step of add-account.
 func (s *Switcher) CaptureAs(cfg *profile.Config, p profile.Profile) error {
-	if err := s.ensureQuit(); err != nil {
+	if err := s.ensureQuit(cfg); err != nil {
 		return err
 	}
 	if err := profile.Capture(s.liveDir, s.store.ProfileDir(p.ID)); err != nil {
@@ -114,14 +226,19 @@ func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool)
 		return fmt.Errorf("unknown profile %q", targetID)
 	}
 	if cfg.ActiveProfile == targetID {
-		// Already active; just make sure the app is up.
+		// Already active; just make sure that holds and the app is up.
+		if cfg.Swapping {
+			if err := s.ensureQuit(cfg); err != nil {
+				return err
+			}
+		}
 		if relaunch {
 			return s.app.Launch()
 		}
 		return nil
 	}
 
-	if err := s.ensureQuit(); err != nil {
+	if err := s.ensureQuit(cfg); err != nil {
 		return err
 	}
 
@@ -131,13 +248,8 @@ func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool)
 	}
 
 	// Swap target snapshot into the live dir, with backup for rollback.
-	if err := s.restoreWithRollback(target.ID); err != nil {
+	if err := s.swapIn(cfg, target.ID, func() { cfg.ActiveProfile = targetID }); err != nil {
 		return err
-	}
-
-	cfg.ActiveProfile = targetID
-	if err := s.store.Save(cfg); err != nil {
-		return fmt.Errorf("save config: %w", err)
 	}
 
 	if relaunch {
@@ -146,24 +258,55 @@ func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool)
 	return nil
 }
 
+// swapIn puts the target snapshot into the live dir, or for "" leaves it signed
+// out, then applies commit to cfg and saves it. A failure is rolled back; when even that fails, cfg stays
+// marked as swapping so the next operation runs Recover.
+func (s *Switcher) swapIn(cfg *profile.Config, targetID string, commit func()) error {
+	if err := s.beginSwap(cfg); err != nil {
+		return err
+	}
+	if rolledBack, err := s.restoreWithRollback(targetID); err != nil {
+		if rolledBack {
+			cfg.Swapping = false
+			err = errors.Join(err, s.store.Save(cfg))
+		}
+		return err
+	}
+	before := *cfg
+	commit()
+	cfg.Swapping = false
+	if err := s.store.Save(cfg); err != nil {
+		*cfg = before // as on disk: still swapping, so this is undone later
+		return fmt.Errorf("save config: %w", err)
+	}
+	// The switch is done; a backup that cannot be deleted now is cleared by
+	// the next one.
+	_ = os.RemoveAll(s.backupDir())
+	return nil
+}
+
 // restoreWithRollback backs up the live dir, restores the target snapshot, and
-// undoes the change from the backup if the restore fails partway through.
-func (s *Switcher) restoreWithRollback(targetID string) error {
+// undoes the change from the backup if either fails partway through.
+func (s *Switcher) restoreWithRollback(targetID string) (rolledBack bool, err error) {
 	bak := s.backupDir()
 	if err := profile.BackupLive(s.liveDir, bak); err != nil {
-		return fmt.Errorf("back up live dir: %w", err)
+		if rbErr := profile.ReturnPartial(bak, s.liveDir); rbErr != nil {
+			return false, fmt.Errorf("back up failed (%v) and undoing it failed (%v)", err, rbErr)
+		}
+		return true, fmt.Errorf("back up live dir: %w", err)
 	}
 
+	if targetID == "" {
+		return true, nil
+	}
 	if err := profile.Restore(s.store.ProfileDir(targetID), s.liveDir); err != nil {
 		// Best-effort rollback; surface the original error either way.
 		if rbErr := profile.RollbackLive(bak, s.liveDir); rbErr != nil {
-			return fmt.Errorf("restore failed (%v) and rollback failed (%v)", err, rbErr)
+			return false, fmt.Errorf("restore failed (%v) and rollback failed (%v)", err, rbErr)
 		}
-		return fmt.Errorf("restore target profile (rolled back): %w", err)
+		return true, fmt.Errorf("restore target profile (rolled back): %w", err)
 	}
-
-	// Success: discard the backup.
-	return os.RemoveAll(bak)
+	return true, nil
 }
 
 // SetMode moves between one-window switching and side-by-side windows.
@@ -182,7 +325,7 @@ func (s *Switcher) SetMode(cfg *profile.Config, mode string) error {
 		return nil
 	}
 	if mode == profile.ModeParallel {
-		if err := s.ensureQuit(); err != nil {
+		if err := s.ensureQuit(cfg); err != nil {
 			return err
 		}
 		if err := s.CaptureActive(cfg); err != nil {
@@ -195,17 +338,18 @@ func (s *Switcher) SetMode(cfg *profile.Config, mode string) error {
 	for _, p := range cfg.Profiles {
 		_ = s.app.QuitAt(s.store.ProfileDir(p.ID), quitTimeout)
 	}
-	if err := s.ensureQuit(); err != nil {
+	if err := s.ensureQuit(cfg); err != nil {
 		return err
 	}
 	if active, ok := cfg.Active(); ok {
-		if err := s.restoreWithRollback(active.ID); err != nil {
+		if err := s.swapIn(cfg, active.ID, func() { cfg.Mode = profile.ModeSwitch }); err != nil {
 			return err
 		}
-	}
-	cfg.Mode = profile.ModeSwitch
-	if err := s.store.Save(cfg); err != nil {
-		return err
+	} else {
+		cfg.Mode = profile.ModeSwitch
+		if err := s.store.Save(cfg); err != nil {
+			return err
+		}
 	}
 	return s.app.Launch()
 }
@@ -243,17 +387,20 @@ func (s *Switcher) PrepareCleanLogin(cfg *profile.Config) error {
 		if err := s.app.QuitDefault(quitTimeout); err != nil {
 			return fmt.Errorf("could not quit Claude Desktop: %w", err)
 		}
-	} else if err := s.ensureQuit(); err != nil {
-		return err
+		if err := s.Recover(cfg); err != nil {
+			return err
+		}
+		// The active account's data is its window's own directory; the live
+		// one is a stale copy that must not replace it.
+	} else {
+		if err := s.ensureQuit(cfg); err != nil {
+			return err
+		}
+		if err := s.CaptureActive(cfg); err != nil {
+			return fmt.Errorf("sync active profile: %w", err)
+		}
 	}
-	if err := s.CaptureActive(cfg); err != nil {
-		return fmt.Errorf("sync active profile: %w", err)
-	}
-	if err := profile.Clear(s.liveDir); err != nil {
-		return fmt.Errorf("clear live dir: %w", err)
-	}
-	cfg.ActiveProfile = ""
-	if err := s.store.Save(cfg); err != nil {
+	if err := s.swapIn(cfg, "", func() { cfg.ActiveProfile = "" }); err != nil {
 		return err
 	}
 	return s.app.Launch()
