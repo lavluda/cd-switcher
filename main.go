@@ -1239,10 +1239,14 @@ func (a *app) safeRun(fn func() error) (err error) {
 
 // unlocked runs a dialog from inside an operation without the state lock, so
 // the tray menu, spinner and stats keep working while the question is open.
-// Operations are serialized by opWorker, so cfg cannot change meanwhile.
+// Operations are serialized by opWorker, so cfg cannot change meanwhile. A
+// token refresh can start, and the operation goes on only once it has ended.
 func (a *app) unlocked(dialog func() error) error {
 	a.mu.Unlock()
-	defer a.mu.Lock()
+	defer func() {
+		a.mu.Lock()
+		a.refreshes.Wait()
+	}()
 	return dialog()
 }
 
@@ -1797,7 +1801,11 @@ func (a *app) doAddAccount() error {
 		if label == "" {
 			label = "Personal"
 		}
-		if err := a.sw.CaptureAs(a.cfg, profile.Profile{ID: a.cfg.NewID(label), Label: label, CreatedAt: time.Now()}); err != nil {
+		p, err := a.newProfile(label)
+		if err != nil {
+			return err
+		}
+		if err := a.sw.CaptureAs(a.cfg, p); err != nil {
 			return err
 		}
 	}
@@ -1845,6 +1853,19 @@ func (a *app) doRetryClaude() error {
 	return nil
 }
 
+// forgetCLI is swapped in tests, which must not reach the real Keychain.
+var forgetCLI = clicreds.Forget
+
+// newProfile is a profile for a new account. Its ID can be one that a removed
+// account had, whose CLI login must not pass to it if deleting that failed.
+func (a *app) newProfile(label string) (profile.Profile, error) {
+	p := profile.Profile{ID: a.cfg.NewID(label), Label: label, CreatedAt: time.Now()}
+	if err := forgetCLI(a.store.Root(), p.ID); err != nil {
+		return p, fmt.Errorf("clear an old Claude Code login saved as %q: %w", p.ID, err)
+	}
+	return p, nil
+}
+
 func (a *app) doSaveAccount() error {
 	if a.sw == nil {
 		return errors.New("Claude Desktop data directory not found")
@@ -1857,7 +1878,10 @@ func (a *app) doSaveAccount() error {
 		label = "Account"
 	}
 
-	p := profile.Profile{ID: a.cfg.NewID(label), Label: label, CreatedAt: time.Now()}
+	p, err := a.newProfile(label)
+	if err != nil {
+		return err
+	}
 	if err := a.sw.CaptureAs(a.cfg, p); err != nil {
 		return err
 	}
@@ -1955,7 +1979,10 @@ func (a *app) captureCurrent(defaultLabel string) error {
 	if label == "" {
 		label = defaultLabel
 	}
-	p := profile.Profile{ID: a.cfg.NewID(label), Label: label, CreatedAt: time.Now()}
+	p, err := a.newProfile(label)
+	if err != nil {
+		return err
+	}
 	if err := a.sw.CaptureAs(a.cfg, p); err != nil {
 		return err
 	}

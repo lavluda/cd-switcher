@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -194,6 +195,48 @@ func TestOperationWaitsForTokenRefresh(t *testing.T) {
 	a.refreshes.Done()
 	if err := <-ran; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A refresh can start while a dialog is open. The operation must not go on to
+// copy the token that it retires.
+func TestOperationWaitsForRefreshStartedDuringDialog(t *testing.T) {
+	a, _ := testApp(t, &profile.Config{ActiveProfile: "one", Profiles: []profile.Profile{{ID: "one"}, {ID: "two"}}})
+	ran := make(chan error, 1)
+	go func() {
+		ran <- a.safeRun(func() error {
+			return a.unlocked(func() error {
+				if !a.claimRefresh("two") {
+					t.Error("an idle account should be refreshable")
+				}
+				return nil
+			})
+		})
+	}()
+	select {
+	case <-ran:
+		t.Fatal("operation went on during a token refresh")
+	case <-time.After(100 * time.Millisecond):
+	}
+	a.refreshes.Done()
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A new account can get a removed one's ID, but never its CLI login.
+func TestNewAccountForgetsOldCLILogin(t *testing.T) {
+	a, _ := testApp(t, &profile.Config{})
+	old := forgetCLI
+	t.Cleanup(func() { forgetCLI = old })
+	var forgot string
+	forgetCLI = func(_, id string) error { forgot = id; return nil }
+	if p, err := a.newProfile("Work"); err != nil || forgot != p.ID {
+		t.Fatalf("id = %q, forgot %q, err = %v", p.ID, forgot, err)
+	}
+	forgetCLI = func(_, _ string) error { return errors.New("locked") }
+	if _, err := a.newProfile("Work"); err == nil {
+		t.Fatal("account created with an old login in place")
 	}
 }
 

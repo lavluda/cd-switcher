@@ -180,7 +180,7 @@ active, for example after you add an account. When CD-Switcher cannot be sure,
 as on an account's first CLI sign-in, it asks before the switch whether to save
 the login for the active account. If you say no, or do not answer within two
 minutes, only Claude Desktop switches: the CLI stays signed in as it is and no
-saved login changes. `/logout` in Claude Code discards the login in use.
+saved login changes. An automatic switch can wait those two minutes too. `/logout` in Claude Code discards the login in use.
 
 **Claude Code limits.** "Read limits from Claude Code" (Switching) makes
 CD-Switcher Claude Code's statusline command. Claude Code reports each

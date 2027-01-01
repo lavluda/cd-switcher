@@ -95,7 +95,7 @@ var ErrUnknownOwner = errors.New("the login in use there is not known to belong 
 // Question is whether the live login should be saved for the account ID.
 type Question struct {
 	ID       string
-	Email    string // who is signed in, "" when that cannot be told
+	Email    string // who is signed in, and for which organization; "" when that cannot be told
 	Replaces bool   // the account has a saved login
 	OldEmail string // whose that is, "" when that cannot be told
 }
@@ -223,7 +223,7 @@ func save(stateDir, active string, ids []string, unfinished bool, ask func(Quest
 		!ask(Question{active, email(prof), replaces, email(copies[active][profileKey])}) {
 		return errors.Join(ErrUnknownOwner, record(""))
 	}
-	// The login may have been renewed, or replaced, before the answer came.
+	// The login may have been renewed, replaced or signed out meanwhile.
 	asked, askedProf := acct, prof
 	if acct, prof, err = readLive(); err != nil {
 		return err
@@ -231,7 +231,7 @@ func save(stateDir, active string, ids []string, unfinished bool, ask func(Quest
 	if askedProf == nil {
 		prof = nil
 	}
-	if !sameToken(asked, acct) && !sameAccount(askedProf, prof) {
+	if len(acct) == 0 || !sameToken(asked, acct) && !sameAccount(askedProf, prof) {
 		return ErrUnknownOwner
 	}
 	return put(active)
@@ -245,8 +245,12 @@ func sameToken(a, b map[string]json.RawMessage) bool {
 func email(prof json.RawMessage) string {
 	var who struct {
 		Email string `json:"emailAddress"`
+		Org   string `json:"organizationName"`
 	}
 	_ = json.Unmarshal(prof, &who)
+	if who.Email != "" && who.Org != "" {
+		return who.Email + " (" + who.Org + ")"
+	}
 	return who.Email
 }
 

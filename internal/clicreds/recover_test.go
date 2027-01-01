@@ -363,6 +363,31 @@ func TestLoginChangedWhileAsking(t *testing.T) {
 	w.saved("c", "c@x", "C2")
 }
 
+// A yes after /logout has nothing to save, and must not cost the saved copy.
+func TestLoggedOutWhileAsking(t *testing.T) {
+	for _, live := range []string{"", `{"mcpOAuth":{}}`} {
+		w := twoAccounts(t)
+		w.signIn("x@x", "X1")
+		err := Save(w.state, "a", ids, func(Question) bool {
+			// The login goes first, the profile a moment later.
+			if delete(w.items, liveService); live != "" {
+				w.items[liveService] = live
+			}
+			return true
+		})
+		if !errors.Is(err, ErrUnknownOwner) {
+			t.Errorf("live %q: err = %v", live, err)
+		}
+		w.saved("a", "a@x", "A1")
+	}
+}
+
+func TestQuestionNamesOrganization(t *testing.T) {
+	if got := email([]byte(`{"emailAddress":"a@x","organizationName":"Acme"}`)); got != "a@x (Acme)" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 // Claude Desktop stays closed while Restore waits, so all waits share a limit.
 func TestBusyLocksDoNotHoldUpSwitch(t *testing.T) {
 	old := lockWait
