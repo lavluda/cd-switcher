@@ -14,6 +14,7 @@ func TestIsClaudeDesktopProcessLinux(t *testing.T) {
 	}{
 		{"claude-desktop", "/usr/lib/claude-desktop/claude-desktop", true},
 		{"claude-desktop", "/opt/Claude/claude-desktop", true},
+		{"claude-desktop", "", true},
 		{"claude", "/tmp/.mount_Claude1a2b/claude", true},
 		{"claude", "/home/x/.local/share/claude/versions/2.1.330", false},
 		{"claude", "/home/x/.local/bin/claude", false},

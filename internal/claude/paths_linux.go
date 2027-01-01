@@ -90,7 +90,7 @@ func launch() error {
 	if err != nil {
 		return err
 	}
-	return exec.Command(path).Start()
+	return startReaped(exec.Command(path))
 }
 
 func launchAt(dir string) error {
@@ -98,7 +98,17 @@ func launchAt(dir string) error {
 	if err != nil {
 		return err
 	}
-	return exec.Command(path, "--user-data-dir="+dir).Start()
+	return startReaped(exec.Command(path, "--user-data-dir="+dir))
+}
+
+// startReaped starts Claude and collects it when it exits. Until then an
+// exited child stays in the process list and would count as running.
+func startReaped(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func desktopExecutable() (string, error) {

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,7 +77,7 @@ func TestCodexSwitchAndBack(t *testing.T) {
 	var saved Saved
 
 	p := Provider{Name: "Local", Harness: harness.Codex, BaseURL: "http://localhost:11434/v1", Model: "qwen3"}
-	if err := ApplyCodex(&p, "k", &saved); err != nil {
+	if err := ApplyCodex(&p, "k", false, &saved); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(cfg)
@@ -89,7 +90,7 @@ func TestCodexSwitchAndBack(t *testing.T) {
 	if !ActiveCodex() {
 		t.Fatal("ActiveCodex false after switch")
 	}
-	if err := ApplyCodex(nil, "", &saved); err != nil {
+	if err := ApplyCodex(nil, "", false, &saved); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(cfg)
@@ -118,4 +119,50 @@ func TestKeys(t *testing.T) {
 func mustJSON(o *cfgfile.Object) string {
 	b, _ := o.MarshalJSON()
 	return string(b)
+}
+
+// The saved official setup goes through config.json between app runs. An
+// official setup with no variables must not be recorded again from a provider.
+func TestOfficialClaudeSurvivesRestart(t *testing.T) {
+	tempHome(t)
+	one := &Provider{Name: "One", Harness: harness.Claude, BaseURL: "https://one"}
+	two := &Provider{Name: "Two", Harness: harness.Claude, BaseURL: "https://two"}
+	var saved Saved
+	if err := ApplyClaude(one, "key-one", &saved); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restarted Saved
+	if err := json.Unmarshal(b, &restarted); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyClaude(two, "key-two", &restarted); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyClaude(nil, "", &restarted); err != nil {
+		t.Fatal(err)
+	}
+	if u := ActiveClaude(); u != "" {
+		t.Fatalf("Official still points at %s", u)
+	}
+}
+
+func TestCodexModelDoesNotLeakToNextProvider(t *testing.T) {
+	h := tempHome(t)
+	path := filepath.Join(h, ".codex", "config.toml")
+	var saved Saved
+	for _, p := range []*Provider{
+		{Name: "One", Harness: harness.Codex, BaseURL: "https://one", Model: "one-model"},
+		{Name: "Two", Harness: harness.Codex, BaseURL: "https://two"},
+	} {
+		if err := ApplyCodex(p, "", false, &saved); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "one-model") {
+		t.Fatalf("model of the previous provider kept:\n%s", b)
+	}
 }

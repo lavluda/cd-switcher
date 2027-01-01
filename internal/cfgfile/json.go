@@ -22,6 +22,10 @@ import (
 // turns backups off (tests).
 var BackupDir string
 
+// OwnDir is CD-Switcher's folder. Its files hold saved logins and keys and
+// are not backed up: a copy would outlive removing them.
+var OwnDir string
+
 // Object is a JSON object that remembers its key order.
 type Object struct {
 	keys []string
@@ -216,7 +220,7 @@ func UpdateJSON(path string, lockStale time.Duration, private bool, fn func(doc 
 
 // WriteFile replaces path atomically. It keeps the existing file's mode, or
 // uses 0600 for private and new files that hold secrets, 0644 otherwise. The
-// first write to each path is backed up to BackupDir.
+// first write to each of another tool's files is backed up to BackupDir.
 func WriteFile(path string, data []byte, private bool) error {
 	path = resolve(path)
 	mode := fs.FileMode(0o644)
@@ -256,6 +260,9 @@ func resolve(path string) string {
 
 func backupOnce(path string) error {
 	if BackupDir == "" {
+		return nil
+	}
+	if OwnDir != "" && strings.HasPrefix(path, resolve(OwnDir)+string(filepath.Separator)) {
 		return nil
 	}
 	name := strings.NewReplacer(string(filepath.Separator), "_", ":", "_").Replace(strings.TrimPrefix(path, string(filepath.Separator)))

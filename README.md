@@ -175,6 +175,12 @@ each account its own CLI login: the Keychain item on macOS,
 `~/.claude/.credentials.json` on Linux and Windows. Only the account keys
 move; MCP sign-ins and plugin secrets stay put. The switch waits for Claude Code's own locks, so it
 never races a token refresh. Quit open `claude` sessions before switching.
+A login is saved under the account it belongs to, even when another one is
+active, for example after you add an account. When CD-Switcher cannot be sure,
+as on an account's first CLI sign-in, it asks before the switch whether to save
+the login for the active account. If you say no, or do not answer within two
+minutes, only Claude Desktop switches: the CLI stays signed in as it is and no
+saved login changes. An automatic switch can wait those two minutes too. `/logout` in Claude Code discards the login in use.
 
 **Claude Code limits.** "Read limits from Claude Code" (Switching) makes
 CD-Switcher Claude Code's statusline command. Claude Code reports each
@@ -289,8 +295,12 @@ CD-Switcher checks GitHub once a day for a newer release and shows **Update
 available: vX.Y.Z** in the tray menu when there is one, opening the release
 page when clicked. **Check for Updates** runs one on demand, and the General
 tab turns the daily check off. The check only reads GitHub's public release
-metadata — it downloads and installs nothing, because `brew upgrade` and the
-releases page already do that.
+metadata.
+
+On macOS the row reads **Install update: vX.Y.Z** instead. Clicking it downloads
+that release's disk image from GitHub, checks that the app in it is signed by the
+same team as the installed one, swaps it in and relaunches. If that is not
+possible, it opens the release page.
 
 Released binaries are stamped with their tag at build time. A local `make
 build` reports its version as `dev` and never claims to be out of date.
@@ -339,14 +349,24 @@ Maintainers: see [RELEASING.md](RELEASING.md) for the macOS and Windows release 
   alone if it does not parse. Only the keys it was asked to change are
   written; key order, comments in TOML, and symlinked dotfiles are kept. The
   first time it changes a file, the original is copied to
-  `<user-config-dir>/cd-switcher/backups/first-write/`.
+  `<user-config-dir>/cd-switcher/backups/first-write/`. These copies can hold
+  API keys. Older versions also put copies of CD-Switcher's own files there,
+  with saved Codex logins and provider keys, and removing an account or provider
+  does not remove its copy. CD-Switcher never reads the folder, so you can delete
+  it when you no longer want the originals.
 - Provider API keys are kept in an owner-only file next to the config, and
   written owner-only into the tool's own settings when that provider is in
   use.
 
 - Claude must be **fully quit** before any swap; the app waits, escalates once,
   and aborts without touching files if it can't exit.
-- Every restore backs up the live directory first and rolls back on error.
+- Every restore backs up the live directory first and rolls back on error. A
+  switch cut off by a crash or power loss is undone at the next start or switch.
+  Anything in the way by then is moved to `Claude.recovered-<date>` beside
+  Claude's data folder. A backup left there by an older version is renamed to
+  `Claude.old-backup-<date>`. CD-Switcher tells you about both. They can hold a
+  login and are never cleaned up, so delete them once you have what you need.
+- Only one CD-Switcher runs at a time, so two can never swap the same files.
 - Caches (`Cache`, `GPUCache`, `blob_storage`, `sentry`, …) and the local sandbox
   VM image (`vm_bundles`, multiple GB) are never copied — Claude regenerates them,
   and copying them per profile would bloat snapshots and risk filling the disk.

@@ -9,18 +9,26 @@
 // grants, plugin secrets) belongs to this machine and stays put. Writes happen
 // under Claude Code's own locks so a token refresh can never interleave, and a
 // small journal lets the next launch finish a switch that was cut off.
+//
+// The live login is not always the active account's: adding an account leaves
+// it alone, a switch can fail, and the user can sign in by hand. So its owner
+// is recorded, a login is only saved for an account whose copy it matches, and
+// the user is asked about any other.
 package clicreds
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/lavluda/cd-switcher/internal/cfgfile"
 	"github.com/lavluda/cd-switcher/internal/fslock"
 )
 
@@ -65,66 +73,271 @@ var cacheKeys = []string{
 // own stored item, next to its credential keys.
 const profileKey = "cdswitcherOauthAccount"
 
-const journalName = "cli-switch.journal"
+const (
+	journalName = "cli-switch.journal"
+	// ownerName holds the ID of the account whose login is live. An empty file
+	// means that is unknown; a missing one, that an older version ran last.
+	ownerName = "cli-owner"
+)
 
 // home is swapped in tests.
 var home = os.UserHomeDir
 
 func storedService(id string) string { return "CD-Switcher CLI " + id }
 
+// lockWait bounds the wait for Claude Code's locks: Claude Desktop is closed
+// meanwhile.
+var lockWait = 5 * time.Second
+
+// ErrUnknownOwner means the live login was not saved, as it matches no account.
+var ErrUnknownOwner = errors.New("the login in use there is not known to belong to any account here, so it was left as it is. CD-Switcher asks about it the next time you switch accounts")
+
+// Question is whether the live login should be saved for the account ID.
+type Question struct {
+	ID       string
+	Email    string // who is signed in, and for which organization; "" when that cannot be told
+	Replaces bool   // the account has a saved login
+	OldEmail string // whose that is, "" when that cannot be told
+}
+
 // Save copies the live CLI login's account keys, plus its profile, into the
-// account's own item. A CLI with no login clears the account's item, so the
+// item of the account it belongs to, which need not be active, the account in
+// use now. When the owner is not certain, ask decides whether it is active's;
+// without a yes (or an ask) nothing is saved and it is ErrUnknownOwner. A CLI
+// that was signed out while its owner was active clears that item, so the
 // account later restores as signed out rather than as a stale login.
-func Save(id string) error {
+func Save(stateDir, active string, ids []string, ask func(Question) bool) error {
+	return save(stateDir, active, ids, unfinished(stateDir), ask)
+}
+
+// unfinished reports whether a Restore was cut off or failed.
+func unfinished(stateDir string) bool {
+	_, err := os.Stat(filepath.Join(stateDir, journalName))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// readLive returns the live login's account keys and its profile.
+func readLive() (acct map[string]json.RawMessage, prof json.RawMessage, err error) {
 	h, err := home()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	blob, found, err := read(liveService, keychainAccount())
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	acct := map[string]json.RawMessage{}
 	if found {
 		live, err := parseObject(blob)
 		if err != nil {
-			return fmt.Errorf("live Claude Code login: %w", err)
+			return nil, nil, fmt.Errorf("live Claude Code login: %w", err)
 		}
 		acct = pick(live, accountKeys)
 	}
-	if len(acct) == 0 {
-		return remove(storedService(id), "")
+	doc, err := readJSONFile(globalConfig(h))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, fmt.Errorf("%s: %w", globalConfig(h), err)
 	}
-	if doc, err := readJSONFile(globalConfig(h)); err == nil {
-		if p, ok := doc["oauthAccount"]; ok {
-			acct[profileKey] = p
-		}
-	}
-	out, err := json.Marshal(acct)
+	return acct, doc["oauthAccount"], nil
+}
+
+func save(stateDir, active string, ids []string, unfinished bool, ask func(Question) bool) error {
+	acct, prof, err := readLive()
 	if err != nil {
 		return err
 	}
-	return write(storedService(id), keychainAccount(), string(out))
+	owner, recorded, err := readOwner(stateDir)
+	if err != nil {
+		return err
+	}
+	if len(acct) == 0 {
+		if prof == nil && !unfinished && owner != "" && owner == active {
+			return remove(storedService(owner), "")
+		}
+		return nil
+	}
+	record := func(id string) error { return setOwner(stateDir, id) }
+	if unfinished && !recorded {
+		// Older versions could stop with one account's login beside another's
+		// profile. Stays so until a Restore finishes.
+		prof = nil
+		record = func(string) error { return nil }
+	}
+
+	copies := map[string]map[string]json.RawMessage{}
+	var sameLogin, samePerson []string
+	for _, id := range ids {
+		blob, found, err := read(storedService(id), "")
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		copies[id], _ = parseObject(blob) // a damaged copy matches nothing
+		if sameToken(copies[id], acct) {
+			sameLogin = append(sameLogin, id)
+		}
+		if sameAccount(prof, copies[id][profileKey]) {
+			samePerson = append(samePerson, id)
+		}
+	}
+	// Accounts can hold the same login; only the record tells them apart.
+	only := func(matches []string) string {
+		if slices.Contains(matches, owner) {
+			return owner
+		}
+		if len(matches) == 1 {
+			return matches[0]
+		}
+		return ""
+	}
+	put := func(id string) error {
+		if prof != nil {
+			acct[profileKey] = prof
+		}
+		out, err := json.Marshal(acct)
+		if err != nil {
+			return err
+		}
+		if err := write(storedService(id), keychainAccount(), string(out)); err != nil {
+			return err
+		}
+		return record(id)
+	}
+
+	if len(sameLogin) > 0 {
+		id := only(sameLogin)
+		switch {
+		case id == "":
+			return nil // saved already
+		case prof != nil && (copies[id][profileKey] == nil || slices.Contains(samePerson, id)):
+			return put(id)
+		}
+		return record(id)
+	}
+	if id := only(samePerson); id != "" {
+		return put(id)
+	}
+	_, replaces := copies[active]
+	if ask == nil || !slices.Contains(ids, active) ||
+		!ask(Question{active, email(prof), replaces, email(copies[active][profileKey])}) {
+		return errors.Join(ErrUnknownOwner, record(""))
+	}
+	// The login may have been renewed, replaced or signed out meanwhile.
+	asked, askedProf := acct, prof
+	if acct, prof, err = readLive(); err != nil {
+		return err
+	}
+	if askedProf == nil {
+		prof = nil
+	}
+	if len(acct) == 0 || !sameToken(asked, acct) && !sameAccount(askedProf, prof) {
+		return ErrUnknownOwner
+	}
+	return put(active)
 }
 
-// Restore makes the account's saved CLI login the live one and reports whether
-// it had one. An account with none leaves the CLI signed out, so it never
-// inherits the previous account's login. stateDir holds the journal.
-func Restore(stateDir, id string) (bool, error) {
-	journal := filepath.Join(stateDir, journalName)
-	if err := os.WriteFile(journal, []byte(id), 0o600); err != nil {
+func sameToken(a, b map[string]json.RawMessage) bool {
+	t := a["claudeAiOauth"]
+	return t != nil && bytes.Equal(t, b["claudeAiOauth"])
+}
+
+func email(prof json.RawMessage) string {
+	var who struct {
+		Email string `json:"emailAddress"`
+		Org   string `json:"organizationName"`
+	}
+	_ = json.Unmarshal(prof, &who)
+	if who.Email != "" && who.Org != "" {
+		return who.Email + " (" + who.Org + ")"
+	}
+	return who.Email
+}
+
+// sameAccount compares two "oauthAccount" profiles. One person can be signed
+// in to several organizations, each with a login of its own.
+func sameAccount(a, b json.RawMessage) bool {
+	type ident struct {
+		Account string `json:"accountUuid"`
+		Org     string `json:"organizationUuid"`
+		Email   string `json:"emailAddress"`
+	}
+	var x, y ident
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	if x.Org != "" && y.Org != "" && x.Org != y.Org {
+		return false
+	}
+	if x.Account != "" && y.Account != "" {
+		return x.Account == y.Account
+	}
+	return x.Email != "" && strings.EqualFold(x.Email, y.Email)
+}
+
+func readOwner(stateDir string) (id string, recorded bool, err error) {
+	b, err := os.ReadFile(filepath.Join(stateDir, ownerName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	return strings.TrimSpace(string(b)), err == nil, err
+}
+
+func setOwner(stateDir, id string) error {
+	return cfgfile.WriteFile(filepath.Join(stateDir, ownerName), []byte(id), true)
+}
+
+// Restore saves the live CLI login as Save does, then makes id's saved login
+// the live one and reports whether it had one. An account with none leaves the
+// CLI signed out, so it never inherits the previous account's login. from is
+// the account that was active until now. stateDir holds the journal.
+func Restore(stateDir, from, id string, ids []string) (bool, error) {
+	h, err := home()
+	if err != nil {
 		return false, err
 	}
-	found, err := commit(id)
+	cutOff := unfinished(stateDir)
+	// Until this is removed, Recover tries again on the next launch.
+	journal := filepath.Join(stateDir, journalName)
+	if err := cfgfile.WriteFile(journal, []byte(id), true); err != nil {
+		return false, err
+	}
+	// Claude Code's refresh locks keep it from rotating the token between the
+	// save and the swap. Both are held until the profile is written too.
+	deadline := time.Now().Add(lockWait)
+	dir := filepath.Join(h, ".claude")
+	refreshA, err := fslock.Acquire(filepath.Join(dir, ".oauth_refresh.lock"), 60*time.Second, time.Until(deadline))
 	if err != nil {
-		return false, err // the journal stays, so Recover retries on next launch
+		return false, err
+	}
+	defer refreshA.Release()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		real = dir
+	}
+	refreshB, err := fslock.Acquire(real+".lock", 60*time.Second, time.Until(deadline))
+	if err != nil {
+		return false, err
+	}
+	defer refreshB.Release()
+
+	if err := save(stateDir, from, ids, cutOff, nil); err != nil {
+		return false, err
+	}
+	found, err := commit(h, id, deadline)
+	if err != nil {
+		return false, err
+	}
+	if err := setOwner(stateDir, id); err != nil {
+		return false, err
 	}
 	return found, os.Remove(journal)
 }
 
 // Recover finishes a Restore that was interrupted, for instance by a crash
-// between the Keychain write and the ~/.claude.json write.
-func Recover(stateDir string) error {
+// between the Keychain write and the ~/.claude.json write. One for an account
+// that is no longer active is left alone.
+func Recover(stateDir, active string, ids []string) error {
 	b, err := os.ReadFile(filepath.Join(stateDir, journalName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -132,18 +345,41 @@ func Recover(stateDir string) error {
 	if err != nil {
 		return err
 	}
-	_, err = Restore(stateDir, strings.TrimSpace(string(b)))
+	// An empty journal was cut off while being written. That is only done once
+	// Claude Desktop has switched, so it was for the active account.
+	id := strings.TrimSpace(string(b))
+	if active == "" || id != "" && id != active {
+		return nil
+	}
+	_, err = Restore(stateDir, active, active, ids)
 	return err
 }
 
-// Forget deletes the account's saved CLI login.
-func Forget(id string) error { return remove(storedService(id), "") }
-
-func commit(id string) (bool, error) {
-	h, err := home()
+// Forget deletes the account's saved CLI login, and what is recorded about it:
+// a later account can get the same ID.
+func Forget(stateDir, id string) error {
+	owner, _, err := readOwner(stateDir)
 	if err != nil {
-		return false, err
+		return err
 	}
+	if owner == id {
+		if err := setOwner(stateDir, ""); err != nil {
+			return err
+		}
+	}
+	journal := filepath.Join(stateDir, journalName)
+	if b, _ := os.ReadFile(journal); strings.TrimSpace(string(b)) == id {
+		// Kept, for no account: the live login may still be half switched.
+		if err := cfgfile.WriteFile(journal, []byte("-"), true); err != nil {
+			return err
+		}
+	}
+	return remove(storedService(id), "")
+}
+
+// commit swaps the live login for id's saved one. The profile is taken out
+// first and put in last, so that one found beside a login is always its own.
+func commit(h, id string, deadline time.Time) (bool, error) {
 	blob, found, err := read(storedService(id), "")
 	if err != nil {
 		return false, err
@@ -154,35 +390,28 @@ func commit(id string) (bool, error) {
 			return false, fmt.Errorf("saved CLI login: %w", err)
 		}
 	}
-
-	// Claude Code's refresh locks keep it from rotating the token while the
-	// item changes under it. Both are held until the profile is written too.
-	dir := filepath.Join(h, ".claude")
-	refreshA, err := fslock.Acquire(filepath.Join(dir, ".oauth_refresh.lock"), 60*time.Second, 10*time.Second)
+	before, _, err := read(liveService, keychainAccount())
 	if err != nil {
 		return false, err
 	}
-	defer refreshA.Release()
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		real = dir
-	}
-	refreshB, err := fslock.Acquire(real+".lock", 60*time.Second, 10*time.Second)
-	if err != nil {
+	path := globalConfig(h)
+	doc, _ := readJSONFile(path)
+	if err := writeProfile(path, nil, deadline); err != nil {
 		return false, err
 	}
-	defer refreshB.Release()
-
-	if err := writeLive(dir, stored); err != nil {
+	if err := writeLive(filepath.Join(h, ".claude"), stored, deadline); err != nil {
+		if now, _, rerr := read(liveService, keychainAccount()); rerr == nil && now == before {
+			err = errors.Join(err, writeProfile(path, doc["oauthAccount"], deadline))
+		}
 		return false, err
 	}
-	return found, writeProfile(globalConfig(h), stored[profileKey])
+	return found, writeProfile(path, stored[profileKey], deadline)
 }
 
 // writeLive replaces the live item's account keys with the stored ones and
 // keeps every other key, under Claude Code's storage lock.
-func writeLive(dir string, stored map[string]json.RawMessage) error {
-	lock, err := fslock.Acquire(filepath.Join(dir, ".storage-write.lock"), 15*time.Second, 10*time.Second)
+func writeLive(dir string, stored map[string]json.RawMessage, deadline time.Time) error {
+	lock, err := fslock.Acquire(filepath.Join(dir, ".storage-write.lock"), 15*time.Second, time.Until(deadline))
 	if err != nil {
 		return err
 	}
@@ -238,11 +467,11 @@ func pick(m map[string]json.RawMessage, keys []string) map[string]json.RawMessag
 // writeProfile sets (or, for nil, removes) "oauthAccount" in ~/.claude.json
 // and drops the account caches, under Claude Code's config lock. Every other
 // key is kept. A file that is not a JSON object is left alone.
-func writeProfile(path string, account json.RawMessage) error {
+func writeProfile(path string, account json.RawMessage, deadline time.Time) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real // keep a dotfiles symlink pointing at the real file
 	}
-	lock, err := fslock.Acquire(path+".lock", 10*time.Second, 8*time.Second)
+	lock, err := fslock.Acquire(path+".lock", 10*time.Second, time.Until(deadline))
 	if err != nil {
 		return err
 	}

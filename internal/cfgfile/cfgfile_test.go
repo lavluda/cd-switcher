@@ -112,3 +112,24 @@ base_url = "http://x"
 		t.Fatalf("inline = %s", got)
 	}
 }
+
+// First-write backups are for other tools' files. A copy of CD-Switcher's own
+// (saved logins, provider keys) would outlive the account it belongs to.
+func TestOwnFilesAreNotBackedUp(t *testing.T) {
+	root := t.TempDir()
+	oldBackup, oldOwn := BackupDir, OwnDir
+	OwnDir = filepath.Join(root, "state")
+	BackupDir = filepath.Join(OwnDir, "backups", "first-write")
+	t.Cleanup(func() { BackupDir, OwnDir = oldBackup, oldOwn })
+	own := filepath.Join(root, "state", "codex-accounts", "a", "auth.json")
+	other := filepath.Join(root, "tool", "settings.json")
+	for _, p := range []string{own, own, other, other} {
+		if err := WriteFile(p, []byte("{}"), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := os.ReadDir(BackupDir)
+	if len(got) != 1 || !strings.Contains(got[0].Name(), "settings.json") {
+		t.Fatalf("backups = %v", got)
+	}
+}

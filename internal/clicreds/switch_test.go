@@ -6,7 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+var ids = []string{"a", "b", "c"}
+
+func yes(Question) bool { return true }
 
 // fakeKeychain swaps the Keychain for a map and home for a temp dir.
 func fakeKeychain(t *testing.T) (items map[string]string, h string) {
@@ -51,13 +56,13 @@ func TestSwitchMovesAccountKeysOnly(t *testing.T) {
 	// Account A is signed in to the CLI, with a machine-wide MCP grant.
 	items[liveService] = `{"claudeAiOauth":{"refreshToken":"A"},"organizationUuid":"orgA","mcpOAuth":{"srv":"M1"}}`
 	os.WriteFile(cfg, []byte(`{"oauthAccount":{"emailAddress":"a@x"},"projects":{"p":1},"modelAccessCache":{"x":1}}`), 0o600)
-	if err := Save("a"); err != nil {
+	if err := Save(state, "a", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 
 	// Account B has never signed in: switching to it signs the CLI out but
 	// keeps the MCP grant and unrelated settings.
-	if found, err := Restore(state, "b"); err != nil || found {
+	if found, err := Restore(state, "a", "b", ids); err != nil || found {
 		t.Fatalf("restore b: found=%v err=%v", found, err)
 	}
 	if got := items[liveService]; got != `{"mcpOAuth":{"srv":"M1"}}` {
@@ -77,7 +82,7 @@ func TestSwitchMovesAccountKeysOnly(t *testing.T) {
 	// Meanwhile a new MCP grant lands; switching back to A restores A's login
 	// and profile without losing it.
 	items[liveService] = `{"mcpOAuth":{"srv":"M2"}}`
-	if found, err := Restore(state, "a"); err != nil || !found {
+	if found, err := Restore(state, "b", "a", ids); err != nil || !found {
 		t.Fatalf("restore a: found=%v err=%v", found, err)
 	}
 	live, _ := parseObject(items[liveService])
@@ -99,9 +104,17 @@ func TestSwitchMovesAccountKeysOnly(t *testing.T) {
 
 func TestSaveWithoutLoginClearsStored(t *testing.T) {
 	items, _ := fakeKeychain(t)
+	state := t.TempDir()
 	items[storedService("a")] = `{"claudeAiOauth":{"refreshToken":"old"}}`
 	items[liveService] = `{"mcpOAuth":{}}`
-	if err := Save("a"); err != nil {
+	setOwner(state, "a")
+	if err := Save(state, "c", ids, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := items[storedService("a")]; !ok {
+		t.Fatal("login lost by signing out to sign in to another account")
+	}
+	if err := Save(state, "a", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := items[storedService("a")]; ok {
@@ -115,7 +128,7 @@ func TestRecoverFinishesInterruptedSwitch(t *testing.T) {
 	items[storedService("a")] = `{"claudeAiOauth":{"refreshToken":"A"},"` + profileKey + `":{"emailAddress":"a@x"}}`
 	// Crash after the journal was written, before anything else.
 	os.WriteFile(filepath.Join(state, journalName), []byte("a"), 0o600)
-	if err := Recover(state); err != nil {
+	if err := Recover(state, "a", ids); err != nil {
 		t.Fatal(err)
 	}
 	if items[liveService] != `{"claudeAiOauth":{"refreshToken":"A"}}` {
@@ -124,7 +137,7 @@ func TestRecoverFinishesInterruptedSwitch(t *testing.T) {
 	if got := compact(profileDoc(t, h)["oauthAccount"]); got != `{"emailAddress":"a@x"}` {
 		t.Fatalf("oauthAccount = %s", got)
 	}
-	if err := Recover(state); err != nil { // no journal: nothing to do
+	if err := Recover(state, "a", ids); err != nil { // no journal: nothing to do
 		t.Fatal(err)
 	}
 }
@@ -133,7 +146,7 @@ func TestProfileThatIsNotJSONIsLeftAlone(t *testing.T) {
 	_, h := fakeKeychain(t)
 	cfg := filepath.Join(h, ".claude.json")
 	os.WriteFile(cfg, []byte("not json"), 0o600)
-	if err := writeProfile(cfg, nil); err == nil {
+	if err := writeProfile(cfg, nil, time.Now()); err == nil {
 		t.Fatal("expected an error for a non-JSON profile")
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != "not json" {
@@ -154,11 +167,18 @@ func TestFileStoreSwitch(t *testing.T) {
 	os.MkdirAll(filepath.Dir(live), 0o700)
 
 	os.WriteFile(live, []byte(`{"claudeAiOauth":{"a":1},"mcpOAuth":{"m":1}}`), 0o600)
-	if err := Save("one"); err != nil {
+	profile := filepath.Join(h, ".claude.json")
+	os.WriteFile(profile, []byte(`{"oauthAccount":{"emailAddress":"one@x"}}`), 0o600)
+	state, ids := t.TempDir(), []string{"one", "two", "never-saved"}
+	if err := Save(state, "one", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(live, []byte(`{"claudeAiOauth":{"b":2},"mcpOAuth":{"m":1}}`), 0o600)
-	if found, err := Restore(t.TempDir(), "one"); err != nil || !found {
+	os.WriteFile(profile, []byte(`{"oauthAccount":{"emailAddress":"two@x"}}`), 0o600)
+	if err := Save(state, "two", ids, yes); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := Restore(state, "two", "one", ids); err != nil || !found {
 		t.Fatalf("restore: found=%v err=%v", found, err)
 	}
 	doc, err := readJSONFile(live)
@@ -168,7 +188,7 @@ func TestFileStoreSwitch(t *testing.T) {
 	if compact(doc["claudeAiOauth"]) != `{"a":1}` || compact(doc["mcpOAuth"]) != `{"m":1}` {
 		t.Fatalf("live after restore: %v", doc)
 	}
-	if found, _ := Restore(t.TempDir(), "never-saved"); found {
+	if found, _ := Restore(state, "one", "never-saved", ids); found {
 		t.Fatal("unsaved account restored a login")
 	}
 	if doc, _ := readJSONFile(live); doc["claudeAiOauth"] != nil || doc["mcpOAuth"] == nil {

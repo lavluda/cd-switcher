@@ -62,7 +62,9 @@ const codexTable = "cdswitcher"
 // Saved is what the official setup had before the first switch away from it.
 // A nil map or nil pointer means nothing has been recorded yet.
 type Saved struct {
-	ClaudeEnv map[string]string `json:"claudeEnv,omitempty"`
+	// ClaudeEnv keeps an empty map apart from nil in JSON: an official setup
+	// with no variables is recorded, not missing.
+	ClaudeEnv map[string]string `json:"claudeEnv"`
 	// CodexRoot holds the encoded TOML values of model and model_provider;
 	// an empty string records that the key was absent.
 	CodexRoot map[string]string `json:"codexRoot,omitempty"`
@@ -158,8 +160,10 @@ func codexConfig() string { return filepath.Join(harness.CodexHome(), "config.to
 
 // ApplyCodex switches Codex to p, or back to the official setup when p is
 // nil. Codex keeps its ChatGPT login in auth.json, which is never touched, so
-// switching back to Official needs no new sign-in.
-func ApplyCodex(p *Provider, key string, saved *Saved) error {
+// switching back to Official needs no new sign-in. keepModel leaves the model
+// in config.toml alone when p names none, for a p that is already in use: the
+// user picked that model for it.
+func ApplyCodex(p *Provider, key string, keepModel bool, saved *Saved) error {
 	path := codexConfig()
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -197,8 +201,12 @@ func ApplyCodex(p *Provider, key string, saved *Saved) error {
 		}
 		text = cfgfile.SetTOMLTable(text, []string{"model_providers", codexTable}, t.String())
 		text = cfgfile.SetTOMLRootKey(text, "model_provider", cfgfile.TOMLString(codexTable))
+		model := saved.CodexRoot["model"] // not the previous provider's
 		if p.Model != "" {
-			text = cfgfile.SetTOMLRootKey(text, "model", cfgfile.TOMLString(p.Model))
+			model = cfgfile.TOMLString(p.Model)
+		}
+		if p.Model != "" || !keepModel {
+			text = cfgfile.SetTOMLRootKey(text, "model", model)
 		}
 	}
 	return cfgfile.WriteFile(path, []byte(text), true)

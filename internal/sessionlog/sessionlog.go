@@ -429,11 +429,13 @@ func nextStep(t time.Time, step time.Duration) time.Time {
 	return t.AddDate(0, 0, 1)
 }
 
+// daysBetween counts calendar days. The dates are compared in UTC, where
+// every day is 24 hours long; a local one can be 23.
 func daysBetween(start, t time.Time) int {
 	t = t.In(time.Local)
-	day := time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, time.Local)
-	startNoon := time.Date(start.Year(), start.Month(), start.Day(), 12, 0, 0, 0, time.Local)
-	return int(day.Sub(startNoon) / (24 * time.Hour))
+	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	first := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	return int(day.Sub(first) / (24 * time.Hour))
 }
 
 func addRow(m map[string]*Row, name, tool string, u Usage) {
