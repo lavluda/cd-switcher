@@ -66,7 +66,7 @@ func TestCrashDuringSwitchKeepsAccountsApart(t *testing.T) {
 			}
 
 			sw, cfg = afterCrash(t, store, live)
-			if err := sw.SwitchTo(cfg, "b", true); err != nil {
+			if err := sw.SwitchTo(cfg, "b", nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := snapshotSession(t, store, "a"); got != "session=a" {
@@ -86,7 +86,7 @@ func TestCrashDuringAddAccountKeepsActive(t *testing.T) {
 	must(t, profile.BackupLive(live, sw.backupDir()))
 
 	sw, cfg = afterCrash(t, store, live)
-	if err := sw.SwitchTo(cfg, "b", true); err != nil {
+	if err := sw.SwitchTo(cfg, "b", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := snapshotSession(t, store, "a"); got != "session=a" {
@@ -130,7 +130,7 @@ func TestFailedBackupIsUndone(t *testing.T) {
 		must(t, os.Chmod(stuck, 0o500))
 		t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) })
 	}
-	if err := sw.SwitchTo(cfg, "b", true); err == nil {
+	if err := sw.SwitchTo(cfg, "b", nil); err == nil {
 		t.Fatal("switch should have failed")
 	}
 	if got := sessionKey(t, live); got != "session=a" || cfg.ActiveProfile != "a" {
@@ -189,7 +189,7 @@ func TestRecoveryKeepsWorkDoneSinceCrash(t *testing.T) {
 
 	sw, cfg = afterCrash(t, store, live)
 	for _, id := range []string{"b", "a", "b"} {
-		must(t, sw.SwitchTo(cfg, id, true))
+		must(t, sw.SwitchTo(cfg, id, nil))
 	}
 	dirs := setAside(t, live)
 	if len(dirs) != 1 {
@@ -210,7 +210,7 @@ func TestClickingActiveAccountAfterCrashRecovers(t *testing.T) {
 	must(t, profile.Restore(store.ProfileDir("b"), live))
 
 	sw, cfg = afterCrash(t, store, live)
-	must(t, sw.SwitchTo(cfg, "a", true))
+	must(t, sw.SwitchTo(cfg, "a", nil))
 	if got := sessionKey(t, live); got != "session=a" {
 		t.Errorf("Claude opened on %q", got)
 	}
@@ -273,7 +273,7 @@ func TestOldBackupIsOnlyMovedAside(t *testing.T) {
 		t.Fatalf("live = %q", got)
 	}
 	for _, id := range []string{"b", "a", "b"} {
-		must(t, sw.SwitchTo(cfg, id, true))
+		must(t, sw.SwitchTo(cfg, id, nil))
 	}
 	if got := snapshotSession(t, store, "a"); got != "session=a, newer" {
 		t.Errorf("a's saved login = %q", got)
@@ -292,7 +292,7 @@ func TestOldBackupNeverLosesActiveLogin(t *testing.T) {
 	write(t, filepath.Join(live+".cdswitch-bak", "Cookies"), "session=old")
 	must(t, os.Chmod(filepath.Join(store.ProfileDir("a"), "Cookies"), 0o000))
 	for range 2 {
-		_ = sw.SwitchTo(cfg, "b", true)
+		_ = sw.SwitchTo(cfg, "b", nil)
 	}
 	if got := snapshotSession(t, store, "a"); got != "session=a" {
 		t.Errorf("a's saved login = %q", got)
@@ -350,11 +350,11 @@ func TestCrashAtEveryStep(t *testing.T) {
 					write(t, filepath.Join(live, "Cookies"), "session=new")
 					write(t, filepath.Join(live, "z", "state"), "new")
 				}
-				more = crashAtRename(t, n, func() error { return sw.SwitchTo(cfg, target, true) })
+				more = crashAtRename(t, n, func() error { return sw.SwitchTo(cfg, target, nil) })
 				write(t, filepath.Join(live, "Cookies"), "session=newer")
 
 				sw, cfg = afterCrash(t, store, live)
-				again = crashAtRename(t, m, func() error { return sw.SwitchTo(cfg, target, true) })
+				again = crashAtRename(t, m, func() error { return sw.SwitchTo(cfg, target, nil) })
 				if !holds(t, filepath.Dir(live), "session=newer") && !(pending && !again) {
 					t.Errorf("pending %v, crash %d then %d: newer work lost", pending, n, m)
 				}
@@ -366,7 +366,7 @@ func TestCrashAtEveryStep(t *testing.T) {
 					}
 				}
 				for _, id := range []string{"b", "a"} {
-					must(t, sw.SwitchTo(cfg, id, true))
+					must(t, sw.SwitchTo(cfg, id, nil))
 				}
 				if !holds(t, live+".cdswitch-bak", "session=old") {
 					t.Fatal("old backup touched")

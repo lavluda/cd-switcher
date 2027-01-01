@@ -122,6 +122,13 @@ func Restore(stateDir, id string) (bool, error) {
 	return found, os.Remove(journal)
 }
 
+// Pending reports whether a Restore has not finished, so the live CLI login may
+// still be the previous account's and must not be saved as the active one's.
+func Pending(stateDir string) bool {
+	_, err := os.Stat(filepath.Join(stateDir, journalName))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
 // Recover finishes a Restore that was interrupted, for instance by a crash
 // between the Keychain write and the ~/.claude.json write.
 func Recover(stateDir string) error {

@@ -1,6 +1,7 @@
 package switcher
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -89,7 +90,7 @@ func TestFullSwitchCycle(t *testing.T) {
 	}
 
 	// --- Switch to A: live session must become A again. ---
-	if err := sw.SwitchTo(cfg, "a", true); err != nil {
+	if err := sw.SwitchTo(cfg, "a", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := sessionKey(t, live); got != "session=A" {
@@ -104,7 +105,7 @@ func TestFullSwitchCycle(t *testing.T) {
 
 	// --- While on A, create new local state, then switch to B. ---
 	write(t, filepath.Join(live, "draft.txt"), "A-draft")
-	if err := sw.SwitchTo(cfg, "b", true); err != nil {
+	if err := sw.SwitchTo(cfg, "b", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := sessionKey(t, live); got != "session=B" {
@@ -116,7 +117,7 @@ func TestFullSwitchCycle(t *testing.T) {
 	}
 
 	// --- Switch back to A: the synced-back draft must reappear. ---
-	if err := sw.SwitchTo(cfg, "a", true); err != nil {
+	if err := sw.SwitchTo(cfg, "a", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, filepath.Join(live, "draft.txt")); got != "A-draft" {
@@ -136,5 +137,41 @@ func TestFullSwitchCycle(t *testing.T) {
 	// No leftover backup dir after successful switches.
 	if _, err := os.Stat(sw.backupDir()); !os.IsNotExist(err) {
 		t.Fatal("rollback backup dir should be cleaned up")
+	}
+}
+
+// noLaunchApp is a Claude Desktop that quits but will not start again.
+type noLaunchApp struct{ fakeApp }
+
+func (*noLaunchApp) Launch() error { return errors.New("launch failed") }
+
+// The CLI login is switched in beforeLaunch. Skipping it when Claude does not
+// start would save the old account's CLI login as the new one's next time.
+func TestFailedRelaunchStillRunsBeforeLaunch(t *testing.T) {
+	tmp := t.TempDir()
+	live := filepath.Join(tmp, "live")
+	store, err := profile.NewStoreAt(filepath.Join(tmp, "cfg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newWith(store, live, &noLaunchApp{})
+	cfg := &profile.Config{}
+	for _, id := range []string{"a", "b"} {
+		write(t, filepath.Join(live, "Cookies"), "session="+id)
+		if err := sw.CaptureAs(cfg, profile.Profile{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"switch", "already active"} {
+		ran := false
+		err := sw.SwitchTo(cfg, "a", func() {
+			ran = true
+			if got := sessionKey(t, live); got != "session=a" || cfg.ActiveProfile != "a" {
+				t.Errorf("%s: ran with session %q, active %q", name, got, cfg.ActiveProfile)
+			}
+		})
+		if err == nil || !ran {
+			t.Errorf("%s: err = %v, beforeLaunch ran = %v", name, err, ran)
+		}
 	}
 }

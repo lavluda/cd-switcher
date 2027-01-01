@@ -218,9 +218,9 @@ func (s *Switcher) CaptureAs(cfg *profile.Config, p profile.Profile) error {
 }
 
 // SwitchTo switches the live account to target: quit -> sync active back ->
-// swap target in (with rollback on failure) -> relaunch. relaunch may be set
-// false by callers that want to leave the app closed.
-func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool) error {
+// swap target in (with rollback on failure) -> relaunch. beforeLaunch, when not
+// nil, runs once the switch is saved, so a failed relaunch cannot skip it.
+func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, beforeLaunch func()) error {
 	target, ok := cfg.Find(targetID)
 	if !ok {
 		return fmt.Errorf("unknown profile %q", targetID)
@@ -232,10 +232,10 @@ func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool)
 				return err
 			}
 		}
-		if relaunch {
-			return s.app.Launch()
+		if beforeLaunch != nil {
+			beforeLaunch()
 		}
-		return nil
+		return s.app.Launch()
 	}
 
 	if err := s.ensureQuit(cfg); err != nil {
@@ -252,10 +252,10 @@ func (s *Switcher) SwitchTo(cfg *profile.Config, targetID string, relaunch bool)
 		return err
 	}
 
-	if relaunch {
-		return s.app.Launch()
+	if beforeLaunch != nil {
+		beforeLaunch()
 	}
-	return nil
+	return s.app.Launch()
 }
 
 // swapIn puts the target snapshot into the live dir, or for "" leaves it signed

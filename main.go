@@ -1372,22 +1372,26 @@ func (a *app) doSwitch(id string) error {
 	logf("switching to %q (id=%s)", p.Label, id)
 	from := a.cfg.ActiveProfile
 	switchCLI := a.cfg.SwitchCLI
-	if switchCLI && from != "" {
+	// After an unfinished CLI switch the live login is not from's, and its own
+	// account already has a copy.
+	if switchCLI && from != "" && !clicreds.Pending(a.store.Root()) {
 		// Without a saved copy, restoring the next login would lose this one.
 		if err := clicreds.Save(from); err != nil {
 			logf("save CLI login for %q, leaving the CLI login as it is: %v", from, err)
 			switchCLI = false
 		}
 	}
-	if err := a.sw.SwitchTo(a.cfg, id, true); err != nil {
-		return err // a pending new login stays pending
-	}
-	a.pendingLogin, a.loginFrom = false, ""
-	if switchCLI {
-		if _, err := clicreds.Restore(a.store.Root(), id); err != nil {
-			logf("restore CLI login for %q: %v", p.Label, err)
-			_ = zenity.Notify("Claude Code login was not switched: " + err.Error())
+	err := a.sw.SwitchTo(a.cfg, id, func() {
+		a.pendingLogin, a.loginFrom = false, ""
+		if switchCLI {
+			if _, err := clicreds.Restore(a.store.Root(), id); err != nil {
+				logf("restore CLI login for %q: %v", p.Label, err)
+				_ = zenity.Notify("Claude Code login was not switched: " + err.Error())
+			}
 		}
+	})
+	if err != nil {
+		return err // before the switch is saved, a pending new login stays pending
 	}
 	logf("switched to %q", p.Label)
 	_ = zenity.Notify(fmt.Sprintf("Switched to %s", p.Label))
