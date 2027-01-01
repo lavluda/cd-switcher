@@ -175,6 +175,11 @@ each account its own CLI login: the Keychain item on macOS,
 `~/.claude/.credentials.json` on Linux and Windows. Only the account keys
 move; MCP sign-ins and plugin secrets stay put. The switch waits for Claude Code's own locks, so it
 never races a token refresh. Quit open `claude` sessions before switching.
+Turn it on while the CLI is signed in to the active account's login. A login is
+saved under the account it belongs to, even when another one is active, for
+example after you add an account or run `/login` yourself. A login that matches
+no account is left in place and you are told: run `/logout` in Claude Code, then
+switch accounts again.
 
 **Claude Code limits.** "Read limits from Claude Code" (Switching) makes
 CD-Switcher Claude Code's statusline command. Claude Code reports each

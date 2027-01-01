@@ -279,8 +279,9 @@ func (a *app) setup() {
 	// "Add account" that would wipe the fresh login.
 	a.pendingLogin = a.cfg.ActiveProfile == "" && len(a.cfg.Profiles) > 0
 	if a.cfg.SwitchCLI {
-		if err := clicreds.Recover(store.Root()); err != nil {
+		if err := clicreds.Recover(store.Root(), a.cfg.ActiveProfile, a.profileIDs()); err != nil {
 			logf("finish interrupted CLI login switch: %v", err)
+			warnDialog("Claude Code login was not switched: " + err.Error())
 		}
 	}
 
@@ -1372,19 +1373,15 @@ func (a *app) doSwitch(id string) error {
 	logf("switching to %q (id=%s)", p.Label, id)
 	from := a.cfg.ActiveProfile
 	switchCLI := a.cfg.SwitchCLI
-	// After an unfinished CLI switch the live login is not from's, and its own
-	// account already has a copy.
-	if switchCLI && from != "" && !clicreds.Pending(a.store.Root()) {
-		// Without a saved copy, restoring the next login would lose this one.
-		if err := clicreds.Save(from); err != nil {
-			logf("save CLI login for %q, leaving the CLI login as it is: %v", from, err)
-			switchCLI = false
-		}
+	if switchCLI {
+		// Restore saves again, but a crash before it must not leave a login
+		// whose owner can only be told while from is active.
+		a.saveCLI(from)
 	}
 	err := a.sw.SwitchTo(a.cfg, id, func() {
 		a.pendingLogin, a.loginFrom = false, ""
 		if switchCLI {
-			if _, err := clicreds.Restore(a.store.Root(), id); err != nil {
+			if _, err := clicreds.Restore(a.store.Root(), from, id, a.profileIDs()); err != nil {
 				logf("restore CLI login for %q: %v", p.Label, err)
 				_ = zenity.Notify("Claude Code login was not switched: " + err.Error())
 			}
@@ -1396,6 +1393,22 @@ func (a *app) doSwitch(id string) error {
 	logf("switched to %q", p.Label)
 	_ = zenity.Notify(fmt.Sprintf("Switched to %s", p.Label))
 	return nil
+}
+
+// saveCLI saves the live Claude Code login under its owner, before the active
+// account changes. A failure only means that a later switch leaves it in place.
+func (a *app) saveCLI(active string) {
+	if err := clicreds.Save(a.store.Root(), active, a.profileIDs()); err != nil {
+		logf("save CLI login: %v", err)
+	}
+}
+
+func (a *app) profileIDs() []string {
+	ids := make([]string, len(a.cfg.Profiles))
+	for i, p := range a.cfg.Profiles {
+		ids[i] = p.ID
+	}
+	return ids
 }
 
 func (a *app) doSetMode(mode string) error {
@@ -1624,12 +1637,19 @@ func (a *app) doSetAutoSwitchAt(percent int) error {
 }
 
 func (a *app) doSetSwitchCLI(on bool) error {
-	// Save the current CLI login under the active account first, so the next
-	// switch back to it restores that login instead of signing the CLI out.
+	if on && a.pendingLogin {
+		// Nothing tells yet which account the current CLI login belongs to.
+		return errors.New("save or cancel the account you're adding first")
+	}
+	// Save the current CLI login first, so the next switch back to its account
+	// restores that login instead of signing the CLI out.
 	if on && !a.cfg.SwitchCLI && a.cfg.ActiveProfile != "" {
-		if err := clicreds.Save(a.cfg.ActiveProfile); err != nil {
+		if err := clicreds.Save(a.store.Root(), a.cfg.ActiveProfile, a.profileIDs()); err != nil {
 			return fmt.Errorf("save the current Claude Code login: %w", err)
 		}
+	}
+	if !on && a.cfg.SwitchCLI {
+		a.saveCLI(a.cfg.ActiveProfile)
 	}
 	a.cfg.SwitchCLI = on
 	return a.store.Save(a.cfg)
@@ -1750,6 +1770,9 @@ func (a *app) doAddAccount() error {
 	}
 
 	from := a.cfg.ActiveProfile
+	if a.cfg.SwitchCLI {
+		a.saveCLI(from)
+	}
 	err = a.sw.PrepareCleanLogin(a.cfg)
 	if a.cfg.ActiveProfile == "" {
 		// The live data is cleared even when relaunching Claude failed, so
@@ -1770,15 +1793,16 @@ func (a *app) doCancelAdd() error {
 	if _, ok := a.cfg.Find(a.loginFrom); ok {
 		id = a.loginFrom
 	}
-	a.loginFrom = ""
 	if a.cfg.IsParallel() {
 		// doSwitch only opens a window here, so end the pending login first.
-		a.pendingLogin, a.cfg.ActiveProfile = false, id
+		a.cfg.ActiveProfile = id
 		if err := a.store.Save(a.cfg); err != nil {
+			a.cfg.ActiveProfile = ""
 			return err
 		}
+		a.pendingLogin, a.loginFrom = false, ""
 	}
-	return a.doSwitch(id) // clears pendingLogin
+	return a.doSwitch(id) // clears pendingLogin and loginFrom
 }
 
 // doRetryClaude looks for Claude Desktop again after it was missing at start,
@@ -1867,7 +1891,7 @@ func (a *app) doRemove(id string) error {
 	if err := a.store.Save(a.cfg); err != nil {
 		return err
 	}
-	if err := clicreds.Forget(id); err != nil {
+	if err := clicreds.Forget(a.store.Root(), id); err != nil {
 		logf("remove saved CLI login %q: %v", id, err)
 	}
 	if a.cfg.IsParallel() && a.sw != nil {

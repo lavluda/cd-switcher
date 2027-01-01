@@ -71,6 +71,27 @@ func TestCancelAddSideBySideEndsPendingLogin(t *testing.T) {
 	}
 }
 
+// A Cancel that fails can be tried again, and must go back to the same account.
+func TestFailedCancelAddKeepsOrigin(t *testing.T) {
+	a, _ := testApp(t, &profile.Config{SwitchCLI: true, Profiles: []profile.Profile{{ID: "one"}, {ID: "two"}}})
+	a.pendingLogin, a.loginFrom = true, "two"
+	if err := a.doCancelAdd(); err == nil { // no Claude here
+		t.Fatal("cancel should have failed")
+	}
+	if !a.pendingLogin || a.loginFrom != "two" {
+		t.Fatalf("pending = %v, from = %q", a.pendingLogin, a.loginFrom)
+	}
+}
+
+// While an account is being added, the CLI login's owner cannot be told.
+func TestSwitchCLIWaitsForPendingLogin(t *testing.T) {
+	a, _ := testApp(t, &profile.Config{Profiles: []profile.Profile{{ID: "one"}}})
+	a.pendingLogin = true
+	if err := a.doSetSwitchCLI(true); err == nil || a.cfg.SwitchCLI {
+		t.Fatalf("err = %v, on = %v", err, a.cfg.SwitchCLI)
+	}
+}
+
 // Renaming a server onto another's name is refused and must lose neither.
 func TestMCPRenameClashKeepsServer(t *testing.T) {
 	a, _ := testApp(t, &profile.Config{MCPServers: []mcp.Server{{Name: "one", Command: "x"}, {Name: "two", Command: "y"}}})
