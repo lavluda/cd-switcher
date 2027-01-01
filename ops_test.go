@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lavluda/cd-switcher/internal/clicreds"
 	"github.com/lavluda/cd-switcher/internal/codex"
 	"github.com/lavluda/cd-switcher/internal/harness"
 	"github.com/lavluda/cd-switcher/internal/mcp"
@@ -83,12 +84,15 @@ func TestFailedCancelAddKeepsOrigin(t *testing.T) {
 	}
 }
 
-// While an account is being added, the CLI login's owner cannot be told.
-func TestSwitchCLIWaitsForPendingLogin(t *testing.T) {
-	a, _ := testApp(t, &profile.Config{Profiles: []profile.Profile{{ID: "one"}}})
-	a.pendingLogin = true
-	if err := a.doSetSwitchCLI(true); err == nil || a.cfg.SwitchCLI {
-		t.Fatalf("err = %v, on = %v", err, a.cfg.SwitchCLI)
+func TestCLIQuestion(t *testing.T) {
+	got := cliQuestion(clicreds.Question{ID: "c", Email: "c@x", Replaces: true, OldEmail: "a@x"}, "Work")
+	for _, want := range []string{"signed in as c@x. Save this login for “Work”?", "replaces the login saved for that account now, a@x"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q lacks %q", got, want)
+		}
+	}
+	if got := cliQuestion(clicreds.Question{ID: "c"}, "Work"); !strings.Contains(got, "cannot tell to which account") || strings.Contains(got, "replaces") {
+		t.Errorf("unknown login: %q", got)
 	}
 }
 

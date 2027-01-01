@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 var ids = []string{"a", "b", "c"}
+
+func yes(Question) bool { return true }
 
 // fakeKeychain swaps the Keychain for a map and home for a temp dir.
 func fakeKeychain(t *testing.T) (items map[string]string, h string) {
@@ -53,7 +56,7 @@ func TestSwitchMovesAccountKeysOnly(t *testing.T) {
 	// Account A is signed in to the CLI, with a machine-wide MCP grant.
 	items[liveService] = `{"claudeAiOauth":{"refreshToken":"A"},"organizationUuid":"orgA","mcpOAuth":{"srv":"M1"}}`
 	os.WriteFile(cfg, []byte(`{"oauthAccount":{"emailAddress":"a@x"},"projects":{"p":1},"modelAccessCache":{"x":1}}`), 0o600)
-	if err := Save(state, "a", ids); err != nil {
+	if err := Save(state, "a", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 
@@ -105,13 +108,13 @@ func TestSaveWithoutLoginClearsStored(t *testing.T) {
 	items[storedService("a")] = `{"claudeAiOauth":{"refreshToken":"old"}}`
 	items[liveService] = `{"mcpOAuth":{}}`
 	setOwner(state, "a")
-	if err := Save(state, "c", ids); err != nil {
+	if err := Save(state, "c", ids, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := items[storedService("a")]; !ok {
 		t.Fatal("login lost by signing out to sign in to another account")
 	}
-	if err := Save(state, "a", ids); err != nil {
+	if err := Save(state, "a", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := items[storedService("a")]; ok {
@@ -143,7 +146,7 @@ func TestProfileThatIsNotJSONIsLeftAlone(t *testing.T) {
 	_, h := fakeKeychain(t)
 	cfg := filepath.Join(h, ".claude.json")
 	os.WriteFile(cfg, []byte("not json"), 0o600)
-	if err := writeProfile(cfg, nil); err == nil {
+	if err := writeProfile(cfg, nil, time.Now()); err == nil {
 		t.Fatal("expected an error for a non-JSON profile")
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != "not json" {
@@ -167,11 +170,14 @@ func TestFileStoreSwitch(t *testing.T) {
 	profile := filepath.Join(h, ".claude.json")
 	os.WriteFile(profile, []byte(`{"oauthAccount":{"emailAddress":"one@x"}}`), 0o600)
 	state, ids := t.TempDir(), []string{"one", "two", "never-saved"}
-	if err := Save(state, "one", ids); err != nil {
+	if err := Save(state, "one", ids, yes); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(live, []byte(`{"claudeAiOauth":{"b":2},"mcpOAuth":{"m":1}}`), 0o600)
 	os.WriteFile(profile, []byte(`{"oauthAccount":{"emailAddress":"two@x"}}`), 0o600)
+	if err := Save(state, "two", ids, yes); err != nil {
+		t.Fatal(err)
+	}
 	if found, err := Restore(state, "two", "one", ids); err != nil || !found {
 		t.Fatalf("restore: found=%v err=%v", found, err)
 	}

@@ -3,10 +3,14 @@ package clicreds
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lavluda/cd-switcher/internal/fslock"
 )
 
 // world is a CLI that accounts sign in to, with what is saved for each.
@@ -48,6 +52,36 @@ func (w *world) restore(from, id string) error {
 	return err
 }
 
+// save answers a question with yes only when it is exactly want, and fails when
+// want is not asked.
+func (w *world) save(active string, want *Question) {
+	w.t.Helper()
+	asked := false
+	w.ok(Save(w.state, active, ids, func(q Question) bool {
+		asked = true
+		if want == nil || q != *want {
+			w.t.Errorf("asked %+v, want %+v", q, want)
+			return false
+		}
+		return true
+	}))
+	if asked != (want != nil) {
+		w.t.Errorf("asked = %v", asked)
+	}
+}
+
+// refused saves with the answer no, and checks that nothing changed.
+func (w *world) refused(active string) {
+	w.t.Helper()
+	before := maps.Clone(w.items)
+	if err := Save(w.state, active, ids, func(Question) bool { return false }); !errors.Is(err, ErrUnknownOwner) {
+		w.t.Errorf("err = %v", err)
+	}
+	if !maps.Equal(before, w.items) {
+		w.t.Errorf("a no changed %v to %v", before, w.items)
+	}
+}
+
 // saved checks an account's copy; an empty token means it has none.
 func (w *world) saved(id, email, token string) {
 	w.t.Helper()
@@ -71,8 +105,10 @@ func (w *world) live(token string) {
 func twoAccounts(t *testing.T) *world {
 	w := newWorld(t)
 	w.signIn("a@x", "A1")
+	w.save("a", &Question{ID: "a", Email: "a@x"})
 	w.ok(w.restore("a", "b"))
 	w.signIn("b@x", "B1")
+	w.save("b", &Question{ID: "b", Email: "b@x"})
 	w.ok(w.restore("b", "a"))
 	w.saved("b", "b@x", "B1")
 	w.live("A1")
@@ -94,7 +130,7 @@ func breakWrites(service string) (repair func()) {
 // Adding c leaves a's login live while c becomes the active account.
 func TestAddedAccountDoesNotTakeLiveLogin(t *testing.T) {
 	w := twoAccounts(t)
-	w.ok(Save(w.state, "a", ids)) // before Add
+	w.save("a", nil) // before Add
 	w.signIn("a@x", "A2")
 	w.ok(w.restore("c", "a"))
 	w.saved("c", "", "")
@@ -105,8 +141,10 @@ func TestAddedAccountDoesNotTakeLiveLogin(t *testing.T) {
 // The first CLI sign-in on an added account is that account's.
 func TestFirstSignInAfterAdd(t *testing.T) {
 	w := twoAccounts(t)
-	w.ok(Save(w.state, "a", ids))
+	w.save("a", nil)
 	w.signIn("c@x", "C1")
+	w.refused("c")
+	w.save("c", &Question{ID: "c", Email: "c@x"})
 	w.ok(w.restore("c", "a"))
 	w.saved("c", "c@x", "C1")
 	w.saved("a", "a@x", "A1")
@@ -144,7 +182,7 @@ func TestFailedRestore(t *testing.T) {
 			repair()
 			w.signIn(tc.email, tc.token)
 			// What turning the setting off and on again does, with b active.
-			w.ok(Save(w.state, "b", ids))
+			w.save("b", nil)
 			w.saved(tc.owner, tc.email, tc.token)
 			w.ok(w.restore("b", "c"))
 			w.saved(tc.owner, tc.email, tc.token)
@@ -157,7 +195,7 @@ func TestFailedRestore(t *testing.T) {
 // Cancel switches back to a while a's own, newer login is still live.
 func TestCancelAddKeepsNewestLogin(t *testing.T) {
 	w := twoAccounts(t)
-	w.ok(Save(w.state, "a", ids))
+	w.save("a", nil)
 	w.signIn("a@x", "A2")
 	w.ok(w.restore("", "a"))
 	w.live("A2")
@@ -196,7 +234,8 @@ func TestUnknownLoginIsLeftAlone(t *testing.T) {
 	w := twoAccounts(t)
 	w.signIn("x@x", "X1")
 	for _, from := range []string{"a", "c"} {
-		if err := w.restore(from, "b"); err == nil || !strings.Contains(err.Error(), "x@x") {
+		w.refused(from)
+		if err := w.restore(from, "b"); !errors.Is(err, ErrUnknownOwner) {
 			t.Fatalf("from %s: err = %v", from, err)
 		}
 	}
@@ -229,6 +268,122 @@ func TestOwnerNeverRecorded(t *testing.T) {
 		t.Fatal("guessed whose login it is")
 	}
 	w.live("X1")
+}
+
+// An older version could save a's login for c. Signing in to c repairs it.
+func TestWrongCopyIsReplaced(t *testing.T) {
+	w := twoAccounts(t)
+	os.Remove(filepath.Join(w.state, ownerName))
+	w.items[storedService("c")] = w.items[storedService("a")]
+	w.signIn("a@x", "A2")
+	w.save("a", &Question{ID: "a", Email: "a@x", Replaces: true, OldEmail: "a@x"})
+	w.ok(w.restore("a", "c"))
+	w.signIn("c@x", "C1")
+	w.save("c", &Question{ID: "c", Email: "c@x", Replaces: true, OldEmail: "a@x"})
+	w.ok(w.restore("c", "a"))
+	w.live("A2")
+	w.saved("c", "c@x", "C1")
+}
+
+// An older version could stop with b's login beside a's profile.
+func TestOldJournalProfileIsNotTrusted(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		w := twoAccounts(t)
+		os.Remove(filepath.Join(w.state, ownerName))
+		os.WriteFile(filepath.Join(w.state, journalName), []byte("b"), 0o600)
+		w.signIn("a@x", "B2")
+		if removed {
+			w.ok(Forget(w.state, "b"))
+			w.refused("")
+			w.refused("")
+			w.saved("a", "a@x", "A1")
+			continue
+		}
+		if err := Recover(w.state, "b", ids); !errors.Is(err, ErrUnknownOwner) {
+			t.Fatalf("err = %v", err)
+		}
+		w.refused("b")
+		w.save("b", &Question{ID: "b", Replaces: true, OldEmail: "b@x"})
+		w.items[liveService] = login("B3") // the switch failed, and time went by
+		w.save("b", &Question{ID: "b", Replaces: true})
+		w.saved("a", "a@x", "A1")
+		w.ok(w.restore("b", "a"))
+		w.save("a", nil)
+		w.live("A1")
+	}
+}
+
+// One failed read must not make a known login unknown.
+func TestFailedReadKeepsOwner(t *testing.T) {
+	w := twoAccounts(t)
+	w.items[storedService("c")] = w.items[storedService("a")] // only the record tells them apart
+	w.signIn("a@x", "A2")
+	works := read
+	read = func(_, _ string) (string, bool, error) { return "", false, errors.New("locked") }
+	if err := Save(w.state, "a", ids, nil); err == nil || errors.Is(err, ErrUnknownOwner) {
+		t.Fatalf("err = %v", err)
+	}
+	read = works
+	w.save("a", nil)
+	w.saved("a", "a@x", "A2")
+}
+
+func TestCopyWithoutProfile(t *testing.T) {
+	w := twoAccounts(t)
+	w.items[storedService("a")] = login("A1")
+	w.signIn("a@x", "A2")
+	w.save("a", &Question{ID: "a", Email: "a@x", Replaces: true})
+	w.items[storedService("a")] = login("A2")
+	w.save("a", nil) // the same token: the profile is filled in
+	w.saved("a", "a@x", "A2")
+}
+
+// b has no copy yet, so its login cannot be told from a first one of c.
+func TestFirstSignInOfAnotherAccountIsNotGuessed(t *testing.T) {
+	w := twoAccounts(t)
+	w.ok(Forget(w.state, "b"))
+	w.ok(w.restore("a", "c"))
+	w.signIn("b@x", "B2")
+	w.refused("c")
+	w.saved("c", "", "")
+}
+
+// The answer is about the login that was shown, not one that replaced it.
+func TestLoginChangedWhileAsking(t *testing.T) {
+	w := twoAccounts(t)
+	w.ok(w.restore("a", "c"))
+	w.signIn("c@x", "C1")
+	err := Save(w.state, "c", ids, func(Question) bool { w.signIn("x@x", "X1"); return true })
+	if !errors.Is(err, ErrUnknownOwner) {
+		t.Fatalf("err = %v", err)
+	}
+	w.saved("c", "", "")
+	w.signIn("c@x", "C1")
+	w.ok(Save(w.state, "c", ids, func(Question) bool { w.signIn("c@x", "C2"); return true }))
+	w.saved("c", "c@x", "C2")
+}
+
+// Claude Desktop stays closed while Restore waits, so all waits share a limit.
+func TestBusyLocksDoNotHoldUpSwitch(t *testing.T) {
+	old := lockWait
+	lockWait = 300 * time.Millisecond
+	t.Cleanup(func() { lockWait = old })
+	for _, name := range []string{".claude/.oauth_refresh.lock", ".claude.lock", ".claude/.storage-write.lock", ".claude.json.lock"} {
+		w := twoAccounts(t)
+		lock := filepath.Join(w.h, name)
+		w.ok(os.Mkdir(lock, 0o700))
+		start := time.Now()
+		if err := w.restore("a", "b"); !errors.Is(err, fslock.ErrBusy) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if took := time.Since(start); took > 3*time.Second {
+			t.Errorf("%s: waited %v", name, took)
+		}
+		w.live("A1")
+		w.ok(os.Remove(lock))
+		w.ok(Recover(w.state, "b", ids))
+		w.live("B1")
+	}
 }
 
 func TestSameEmailInAnotherOrganization(t *testing.T) {

@@ -1374,9 +1374,12 @@ func (a *app) doSwitch(id string) error {
 	from := a.cfg.ActiveProfile
 	switchCLI := a.cfg.SwitchCLI
 	if switchCLI {
-		// Restore saves again, but a crash before it must not leave a login
-		// whose owner can only be told while from is active.
-		a.saveCLI(from)
+		// Restore saves again, but only here can the user be asked: before
+		// Claude is closed and Claude Code's locks are held.
+		if err := a.saveCLI(from); errors.Is(err, clicreds.ErrUnknownOwner) {
+			switchCLI = false
+			_ = zenity.Notify("Claude Code login was not switched: " + err.Error())
+		}
 	}
 	err := a.sw.SwitchTo(a.cfg, id, func() {
 		a.pendingLogin, a.loginFrom = false, ""
@@ -1396,11 +1399,38 @@ func (a *app) doSwitch(id string) error {
 }
 
 // saveCLI saves the live Claude Code login under its owner, before the active
-// account changes. A failure only means that a later switch leaves it in place.
-func (a *app) saveCLI(active string) {
-	if err := clicreds.Save(a.store.Root(), active, a.profileIDs()); err != nil {
+// account changes, and asks when that is not certain.
+func (a *app) saveCLI(active string) error {
+	err := clicreds.Save(a.store.Root(), active, a.profileIDs(), a.askCLI)
+	if err != nil {
 		logf("save CLI login: %v", err)
 	}
+	return err
+}
+
+func (a *app) askCLI(q clicreds.Question) bool {
+	p, _ := a.cfg.Find(q.ID)
+	// An automatic switch must not wait for someone who is away.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	return a.unlocked(func() error {
+		return zenity.Question(cliQuestion(q, p.Label), zenity.Title("Claude Code login"),
+			zenity.OKLabel("Save"), zenity.CancelLabel("Don't save"), zenity.DefaultCancel(), zenity.Context(ctx))
+	}) == nil
+}
+
+func cliQuestion(q clicreds.Question, label string) string {
+	msg := "Claude Code is signed in, but CD-Switcher cannot tell to which account."
+	if q.Email != "" {
+		msg = fmt.Sprintf("Claude Code is signed in as %s.", q.Email)
+	}
+	msg += fmt.Sprintf(" Save this login for “%s”?", label)
+	if q.OldEmail != "" {
+		msg += fmt.Sprintf("\n\nIt replaces the login saved for that account now, %s.", q.OldEmail)
+	} else if q.Replaces {
+		msg += "\n\nIt replaces the login saved for that account now."
+	}
+	return msg + "\n\nIf you don't save it, Claude Code stays signed in as it is and no saved login changes."
 }
 
 func (a *app) profileIDs() []string {
@@ -1637,19 +1667,18 @@ func (a *app) doSetAutoSwitchAt(percent int) error {
 }
 
 func (a *app) doSetSwitchCLI(on bool) error {
-	if on && a.pendingLogin {
-		// Nothing tells yet which account the current CLI login belongs to.
-		return errors.New("save or cancel the account you're adding first")
-	}
 	// Save the current CLI login first, so the next switch back to its account
 	// restores that login instead of signing the CLI out.
 	if on && !a.cfg.SwitchCLI && a.cfg.ActiveProfile != "" {
-		if err := clicreds.Save(a.store.Root(), a.cfg.ActiveProfile, a.profileIDs()); err != nil {
+		// One that is not saved stays in place, and the next switch asks again.
+		if err := a.saveCLI(a.cfg.ActiveProfile); err != nil && !errors.Is(err, clicreds.ErrUnknownOwner) {
 			return fmt.Errorf("save the current Claude Code login: %w", err)
 		}
 	}
 	if !on && a.cfg.SwitchCLI {
-		a.saveCLI(a.cfg.ActiveProfile)
+		if err := clicreds.Save(a.store.Root(), a.cfg.ActiveProfile, a.profileIDs(), nil); err != nil {
+			logf("save CLI login: %v", err)
+		}
 	}
 	a.cfg.SwitchCLI = on
 	return a.store.Save(a.cfg)
@@ -1754,6 +1783,10 @@ func (a *app) doAddAccount() error {
 		return err // ErrCanceled handled upstream
 	}
 
+	if a.cfg.SwitchCLI {
+		_ = a.saveCLI(a.cfg.ActiveProfile) // one that is not saved stays in place
+	}
+
 	// If we have never captured the current account, do that first so it isn't
 	// lost when we clear the live dir for a fresh login.
 	if a.cfg.ActiveProfile == "" && len(a.cfg.Profiles) == 0 {
@@ -1770,9 +1803,6 @@ func (a *app) doAddAccount() error {
 	}
 
 	from := a.cfg.ActiveProfile
-	if a.cfg.SwitchCLI {
-		a.saveCLI(from)
-	}
 	err = a.sw.PrepareCleanLogin(a.cfg)
 	if a.cfg.ActiveProfile == "" {
 		// The live data is cleared even when relaunching Claude failed, so
