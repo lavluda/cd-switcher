@@ -1,0 +1,23 @@
+name: Security audit
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # new vulnerabilities also appear when the code does not change
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: lavluda/GHA-security-checks@084b3eff944230dad3ef453b57d5af9386f22cbe # v0.9.0
+        with:
+          mode: audit
+          comment: false
+          summary: true
+          annotations: true
