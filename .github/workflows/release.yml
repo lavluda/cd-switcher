@@ -122,7 +122,7 @@ jobs:
 
       - name: Attach Linux tarball to release
         if: runner.os == 'Linux'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.TAG }}
           files: cd-switcher-linux-amd64.tar.gz
@@ -161,7 +161,7 @@ jobs:
           }
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.TAG }}
           files: ${{ runner.os == 'Windows' && 'signed/' || '' }}cd-switcher-${{ matrix.name }}${{ matrix.ext }}
